@@ -278,6 +278,11 @@ pub(crate) fn sent_untouched() {
 
 /// The report's line, per frame (every build, beside the host objects
 /// made).
+#[cfg(test)]
+pub(crate) fn alive_count() -> u64 {
+    COUNTS[ALIVE].load(Relaxed)
+}
+
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
