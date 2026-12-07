@@ -280,8 +280,7 @@ extern "system" fn window_proc(
     // window (`Process.CloseMainWindow`, `taskkill` without `/F`): a console
     // title never sees either, and passing `WM_CLOSE` through destroys the
     // window while the title keeps presenting to it.
-    // SAFETY: `hwnd` is the window this procedure runs for.
-    let top_level = message == wm::WM_CLOSE && unsafe { wm::GetParent(hwnd) }.is_null();
+    let top_level = message == wm::WM_CLOSE && is_top_level_window(hwnd);
     if let Some(why) = close_request(message, wparam, top_level) {
         end_title(why, Box::new(|| {}));
         return 0;
@@ -319,6 +318,16 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+/// Whether `hwnd` is a top-level window (unowned or owned) rather than a
+/// child window. `GetParent` returns the owner for owned top-level windows, so
+/// `GetAncestor(hwnd, GA_ROOT) == hwnd` is used to distinguish top-level
+/// windows from children.
+fn is_top_level_window(hwnd: HWND) -> bool {
+    // SAFETY: `GetAncestor` returns null on an invalid/null handle and walks
+    // only parent (not owner) links for `GA_ROOT`.
+    !hwnd.is_null() && unsafe { wm::GetAncestor(hwnd, wm::GA_ROOT) } == hwnd
 }
 
 /// How a close asked of the window is logged, if `message` is one: a user
@@ -470,5 +479,81 @@ mod tests {
         );
         assert_eq!(close_request(wm::WM_CLOSE, 0, false), None);
         assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, true), None);
+    }
+
+    #[test]
+    fn is_top_level_window_distinguishes_owned_top_level_from_child() {
+        assert!(!is_top_level_window(std::ptr::null_mut()));
+
+        // SAFETY: built-in "STATIC" class; all created windows are destroyed before return.
+        unsafe {
+            let owner = wm::CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-test-owner"),
+                wm::WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!owner.is_null(), "failed to create owner test window");
+
+            let owned = wm::CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-test-owned"),
+                wm::WS_POPUP,
+                0,
+                0,
+                32,
+                32,
+                owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!owned.is_null(), "failed to create owned top-level window");
+
+            let child = wm::CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-test-child"),
+                wm::WS_CHILD,
+                0,
+                0,
+                16,
+                16,
+                owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!child.is_null(), "failed to create child test window");
+
+            // Confirm GetParent returns the owner for an owned top-level window,
+            // while GA_ROOT classifies both unowned and owned top-level windows as true.
+            assert_eq!(wm::GetParent(owned), owner);
+            assert!(is_top_level_window(owner));
+            assert!(is_top_level_window(owned));
+            assert!(!is_top_level_window(child));
+
+            assert_eq!(
+                close_request(wm::WM_CLOSE, 0, is_top_level_window(owned)),
+                Some("window closed (WM_CLOSE)")
+            );
+            assert_eq!(
+                close_request(wm::WM_CLOSE, 0, is_top_level_window(child)),
+                None
+            );
+
+            wm::DestroyWindow(child);
+            wm::DestroyWindow(owned);
+            wm::DestroyWindow(owner);
+        }
     }
 }
