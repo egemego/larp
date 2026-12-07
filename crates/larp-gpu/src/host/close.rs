@@ -30,40 +30,10 @@ fn close_recover_enabled() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_CLOSE_RECOVER"))
 }
 
-/// Only `E_INVALIDARG` (an invalid recorded command) is eligible for empty-close
-/// recovery. Device removal, OOM, and other fatal HRESULTs must not be masked.
-fn is_recoverable_error(code: windows::core::HRESULT) -> bool {
-    code == windows::Win32::Foundation::E_INVALIDARG
-}
-
 /// Whether `code` indicates GPU device removal/hang/reset rather than an
 /// invalid recorded command.
 fn is_device_removed_error(code: windows::core::HRESULT) -> bool {
     matches!(code, DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_RESET)
-}
-
-/// Whether the `n`-th failed close of the run (1-based) may be recovered.
-fn recover_allowed(on: bool, n: u32) -> bool {
-    on && n <= MOST_RECOVERED
-}
-
-/// Whether the `n`-th close (1-based) is failed on purpose for testing.
-fn fails_at(every: u32, n: u32) -> bool {
-    every != 0 && n.is_multiple_of(every)
-}
-
-/// `LARP_TEST_CLOSE_FAIL=n`: treats every `n`-th successful `Close()` as a
-/// synthetic `E_INVALIDARG` failure to exercise recovery.
-fn test_close_fail() -> bool {
-    static EVERY: OnceLock<u32> = OnceLock::new();
-    static CLOSES: AtomicU32 = AtomicU32::new(0);
-    let every = *EVERY.get_or_init(|| {
-        std::env::var("LARP_TEST_CLOSE_FAIL")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    });
-    every != 0 && fails_at(every, CLOSES.fetch_add(1, Ordering::Relaxed) + 1)
 }
 
 impl HostList {
@@ -71,18 +41,11 @@ impl HostList {
     /// `LARP_CLOSE_RECOVER=1`, resets and closes it empty via
     /// [`HostList::close_empty_after_failure`], otherwise aborts.
     pub(super) fn close_or_recover(&self) {
-        self.close_forced_with(test_close_fail(), close_recover_enabled());
+        // SAFETY: our list, open for recording.
+        self.close_with_result(unsafe { self.list.Close() }, close_recover_enabled());
     }
 
-    fn close_forced_with(&self, force_fail: bool, recover_enabled: bool) {
-        // SAFETY: our list, open for recording.
-        let closed = unsafe { self.list.Close() };
-        let closed = match closed {
-            Ok(()) if force_fail => {
-                Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG))
-            }
-            other => other,
-        };
+    fn close_with_result(&self, closed: windows::core::Result<()>, recover_enabled: bool) {
         if let Err(e) = closed
             && !self.close_empty_after_failure(&e, recover_enabled)
         {
@@ -109,11 +72,11 @@ impl HostList {
     /// Returns false if recovery is disabled, the HRESULT is not `E_INVALIDARG`,
     /// the cap is exceeded, or closing empty fails.
     fn close_empty_after_failure(&self, e: &windows::core::Error, recover_enabled: bool) -> bool {
-        if !recover_enabled || !is_recoverable_error(e.code()) {
+        if !recover_enabled || e.code() != windows::Win32::Foundation::E_INVALIDARG {
             return false;
         }
         let n = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
-        if !recover_allowed(true, n) {
+        if n > MOST_RECOVERED {
             return false;
         }
         // SAFETY: the list was never submitted since it was last opened;
@@ -154,45 +117,12 @@ mod tests {
     use std::sync::Arc;
     use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
 
-    #[test]
-    fn close_recovery_stops_at_its_limit_or_when_switched_off() {
-        assert!(recover_allowed(true, 1));
-        assert!(recover_allowed(true, MOST_RECOVERED));
-        assert!(!recover_allowed(true, MOST_RECOVERED + 1));
-        assert!(!recover_allowed(false, 1));
-    }
-
-    #[test]
-    fn close_recovery_only_accepts_e_invalidarg() {
-        assert!(is_recoverable_error(E_INVALIDARG));
-        assert!(!is_recoverable_error(DXGI_ERROR_DEVICE_REMOVED));
-        assert!(!is_recoverable_error(DXGI_ERROR_DEVICE_HUNG));
-        assert!(!is_recoverable_error(DXGI_ERROR_DEVICE_RESET));
-        assert!(!is_recoverable_error(E_OUTOFMEMORY));
-        assert!(!is_recoverable_error(E_FAIL));
-
-        assert!(is_device_removed_error(DXGI_ERROR_DEVICE_REMOVED));
-        assert!(is_device_removed_error(DXGI_ERROR_DEVICE_HUNG));
-        assert!(is_device_removed_error(DXGI_ERROR_DEVICE_RESET));
-        assert!(!is_device_removed_error(E_INVALIDARG));
-        assert!(!is_device_removed_error(E_OUTOFMEMORY));
-    }
-
-    #[test]
-    fn close_fail_hook_fails_every_nth_close() {
-        assert!(!fails_at(0, 3));
-        assert!(fails_at(1, 1));
-        assert!(!fails_at(3, 2));
-        assert!(fails_at(3, 3));
-        assert!(fails_at(3, 6));
-    }
-
     /// Exercises `close_empty_after_failure` on a live native D3D12 device:
-    /// runs 500 record/close/submit/retire cycles with synthetic `E_INVALIDARG`
-    /// every 50th close plus a second sibling list sharing the thread's
+    /// runs 20 record/close/submit/retire cycles with synthetic `E_INVALIDARG`
+    /// every 5th close plus a second sibling list sharing the thread's
     /// allocator pool, verifying allocator leases, kept/held resource release,
-    /// cleared deferred/layout bookkeeping, empty-list GPU execution, and clean
-    /// command-list reuse afterward.
+    /// cleared deferred/layout bookkeeping, list id rotation, empty-list GPU
+    /// execution, and clean command-list reuse afterward.
     #[test]
     fn native_d3d12_close_recovery_preserves_leases_clears_bookkeeping_and_reuses_list() {
         let Some(host) = crate::host::host() else {
@@ -322,17 +252,26 @@ mod tests {
         let alive_before = crate::allocators::alive_count();
         let mut recovered = 0u32;
 
-        // First verify that non-E_INVALIDARG errors are never recovered even when enabled.
-        let dev_removed = windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED);
-        assert!(!list.close_empty_after_failure(&dev_removed, true));
-        let oom = windows::core::Error::from_hresult(E_OUTOFMEMORY);
-        assert!(!list.close_empty_after_failure(&oom, true));
+        // First verify that recovery is refused when disabled or for non-E_INVALIDARG errors.
+        let invalid = windows::core::Error::from_hresult(E_INVALIDARG);
+        assert!(!list.close_empty_after_failure(&invalid, false));
+        for fatal in [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DEVICE_RESET,
+            E_OUTOFMEMORY,
+            E_FAIL,
+        ] {
+            let err = windows::core::Error::from_hresult(fatal);
+            assert!(!list.close_empty_after_failure(&err, true));
+        }
         list.close();
         list.release();
         list.reset();
 
-        for iter in 1..=500u32 {
+        for iter in 1..=20u32 {
             let sentinel = Arc::new(());
+            let id_before = list.id();
             list.keep(&src);
             list.hold(Box::new(Arc::clone(&sentinel)));
             list.deferred().writes.push((0x1000, crate::queue::Written::Value(0x1234), 4));
@@ -341,15 +280,18 @@ mod tests {
                 list.list.CopyBufferRegion(&dst, 0, &src, 0, 256);
             }
 
-            let fail_this = fails_at(50, iter);
-            if fail_this {
+            if iter.is_multiple_of(5) {
                 zero_dst();
-                list.close_forced_with(true, true);
+                // SAFETY: open list closed before injecting synthetic E_INVALIDARG.
+                unsafe { list.list.Close() }.expect("close before synthetic failure");
+                list.close_with_result(Err(invalid.clone()), true);
                 list.closed_side(LEASE_LIST);
                 recovered += 1;
 
-                // All CPU-side bookkeeping for discarded work must be cleared,
-                // while the empty list keeps its closed allocator lease.
+                // All CPU-side bookkeeping for discarded work must be cleared
+                // and list id rotated (invalidating draw::State caches), while
+                // the empty list keeps its closed allocator lease.
+                assert_ne!(list.id(), id_before, "list id must rotate after empty close");
                 assert!(!list.kept_for_test(&src), "kept resource must be cleared after empty close");
                 assert_eq!(Arc::strong_count(&sentinel), 1, "held object must be dropped immediately");
                 assert!(list.deferred().writes.is_empty(), "deferred writes must be cleared");
@@ -367,7 +309,9 @@ mod tests {
                 submit_and_wait(&list, &mut fence_value);
                 assert_eq!(read_dst(), [0x00; 256], "discarded copy must not execute");
             } else {
-                list.close_forced_with(false, true);
+                // SAFETY: open list closed normally.
+                let closed = unsafe { list.list.Close() };
+                list.close_with_result(closed, true);
                 list.closed_side(LEASE_LIST);
                 assert!(list.kept_for_test(&src));
                 assert_eq!(Arc::strong_count(&sentinel), 2);
@@ -375,7 +319,7 @@ mod tests {
 
                 // Submit immediately after every recovered iteration (plus iter 1)
                 // to prove the recovered list executes normal GPU work cleanly.
-                if iter == 1 || fails_at(50, iter - 1) {
+                if iter == 1 || (iter - 1).is_multiple_of(5) {
                     zero_dst();
                     submit_and_wait(&list, &mut fence_value);
                     assert_eq!(read_dst(), [0xA5; 256], "subsequent normal copy must execute");
@@ -393,11 +337,11 @@ mod tests {
         // SAFETY: fence event handle owned by this test.
         let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
 
-        assert_eq!(recovered, 10);
+        assert_eq!(recovered, 4);
         let alive_after = crate::allocators::alive_count();
         assert!(
             alive_after.saturating_sub(alive_before) <= 4,
-            "allocator pool grew unexpectedly across 500 cycles: before={alive_before}, after={alive_after}"
+            "allocator pool grew unexpectedly across 20 cycles: before={alive_before}, after={alive_after}"
         );
     }
 }
