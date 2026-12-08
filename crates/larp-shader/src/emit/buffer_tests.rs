@@ -110,6 +110,106 @@ fn normalized_quotients_are_nearest_for_every_code() {
     }
 }
 
+/// A model of `Lower::f16_bits` to nearest even, on the bits as it emits them.
+fn model_f16_bits(x: u32) -> u32 {
+    let sign = x >> 16 & 0x8000;
+    let a = x & 0x7FFF_FFFF;
+    if a > 0x7F80_0000 {
+        return sign | 0x7E00 | (a >> 13 & 0x3FF);
+    }
+    let r = if a < 0x3880_0000 {
+        let e = a >> 23;
+        let s = (126 - e).min(31);
+        let mant = if e == 0 { 0 } else { a & 0x7F_FFFF | 0x80_0000 };
+        let q = mant >> s;
+        let half = mant >> (s - 1) & 1;
+        let rest = u32::from(mant & ((1 << (s - 1)) - 1) != 0);
+        q + (half & (rest | q & 1))
+    } else if a == 0x7F80_0000 {
+        0x7C00
+    } else {
+        let rebased = a.wrapping_sub(0x3800_0000);
+        let normal = rebased.wrapping_add(0xFFF).wrapping_add(rebased >> 13 & 1) >> 13;
+        normal.min(0x7C00)
+    };
+    r | sign
+}
+
+/// The f16 IEEE 754 rounds `x` to, ties to even (in f64, exact for these), a
+/// NaN as RDNA2 quiets it: the top of its payload, its sign.
+fn ieee_f16(x: u32) -> u32 {
+    let sign = x >> 16 & 0x8000;
+    let f = f32::from_bits(x);
+    if f.is_nan() {
+        return sign | 0x7E00 | (x >> 13 & 0x3FF);
+    }
+    // The half's binade (subnormals that of 2^-14), and its unit in the last place.
+    let exp = ((x >> 23 & 0xFF) as i32 - 127).max(-14);
+    if exp > 15 {
+        return sign | 0x7C00;
+    }
+    let units = (f64::from(f.abs()) / 2f64.powi(exp - 10)).round_ties_even() as u32;
+    let bits = if exp == -14 && units < 1024 {
+        units
+    } else if units == 2048 {
+        ((exp + 16) as u32) << 10
+    } else {
+        ((exp + 15) as u32) << 10 | (units - 1024)
+    };
+    sign | bits.min(0x7C00)
+}
+
+/// f32 bits for the f16 conversions: a stride over all of them, and in every
+/// binade and sign the mantissas about the bits a half rounds off.
+fn f16_cases() -> Vec<u32> {
+    let mut xs: Vec<u32> = (0..=u32::MAX).step_by(65_521).collect();
+    for sign in [0, 0x8000_0000] {
+        for e in 0..=255u32 {
+            for j in 0..23 {
+                for m in [1u32 << j, (1 << j) - 1, (1 << j) | 1, 3 << j, 0x7F_FFFF >> j, 0x7F_FFFF ^ (1 << j)] {
+                    xs.push(sign | e << 23 | (m & 0x7F_FFFF));
+                }
+            }
+        }
+    }
+    xs
+}
+
+/// A model of `Lower::f16_bits` to nearest even as it emits it: the half's
+/// units in the last place of the f32's binade (2^-24 below 2^-14) by an exact
+/// power-of-two scale and `round_ne`, under the binade's exponent bits.
+fn model_f16_bits_scaled(x: u32) -> u32 {
+    let sign = x >> 16 & 0x8000;
+    let a = x & 0x7FFF_FFFF;
+    if a > 0x7F80_0000 {
+        return sign | 0x7E00 | (a >> 13 & 0x3FF);
+    }
+    if a >= 0x477F_F000 {
+        return sign | 0x7C00;
+    }
+    let e = (a >> 23).max(113);
+    let scale = f32::from_bits((264 - e) << 23);
+    let units = (f32::from_bits(a) * scale).round_ties_even() as u32;
+    sign | ((e - 113) << 10) + units
+}
+
+/// `f16_bits`'s nearest-even bits, on the bits as before and by `round_ne` as
+/// now, are IEEE 754's for every class: normals, half subnormals, f32
+/// denormals, overflow, infinities and NaNs.
+#[test]
+fn f16_bits_to_nearest_even_are_ieee_754s() {
+    for x in f16_cases() {
+        let want = ieee_f16(x);
+        assert_eq!(model_f16_bits(x), want, "on the bits: {x:#010x} ({})", f32::from_bits(x));
+        assert_eq!(model_f16_bits_scaled(x), want, "by round_ne: {x:#010x} ({})", f32::from_bits(x));
+    }
+    for (f, want) in [(65504.0f32, 0x7BFF), (65519.99, 0x7BFF), (65520.0, 0x7C00), (2f32.powi(-24), 1), (2f32.powi(-25), 0)] {
+        assert_eq!(ieee_f16(f.to_bits()), want, "{f}");
+    }
+    assert_eq!(ieee_f16(0x8000_0001), 0x8000, "an f32 denormal is a zero of its sign");
+    assert_eq!(ieee_f16(0xFFC0_1234), 0xFE00 | 0x1234 >> 13, "a NaN keeps its sign and payload's top");
+}
+
 #[cfg(windows)]
 mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -1491,5 +1591,34 @@ mod gpu {
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
+    }
+
+    /// VOP2 `op vdst, src0, vsrc1`.
+    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// `v_cvt_f16_f32 v0, v1`, rounding to nearest even.
+    const CVT_F16: u32 = vop1(0x00a, 0, vgpr(1));
+
+    /// A conversion to f16 to nearest even scales to the half's units and rounds them with
+    /// the host's `round_ne` (no bit arithmetic for the rounding), and gives IEEE 754's bits
+    /// on the hardware adapter and on WARP, whose own `fptrunc float to half` truncates.
+    #[test]
+    fn round_to_nearest_f16_is_ieee_754s_on_every_host() {
+        let (shader, ops) = super::super::shader::recording(|| build_valu_cs(&[CVT_F16]));
+        assert_eq!(ops.iter().filter(|o| *o == "unary.f32").count(), 1, "one round_ne: {ops:?}");
+        let cases: Vec<[u32; 4]> = super::f16_cases().into_iter().step_by(64).map(|x| [x, 0, 0, 0]).collect();
+        run_cases(&shader, &cases, |backend, case, got| {
+            let want = super::ieee_f16(case[0]);
+            assert_eq!(got & 0xFFFF, want, "{backend}: {:#010x} ({})", case[0], f32::from_bits(case[0]));
+        });
+    }
+
+    /// Toward zero (`v_cvt_pkrtz_f16_f32`) stays on the bits, as before.
+    #[test]
+    fn round_toward_zero_f16_stays_on_the_bits() {
+        let (_, ops) = super::super::shader::recording(|| build_valu_cs(&[vop2(0x02f, 0, vgpr(1), 2)]));
+        assert!(!ops.iter().any(|o| o == "unary.f32"), "{ops:?}");
     }
 }
