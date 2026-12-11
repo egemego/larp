@@ -10,6 +10,9 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// [`Module::listing`] of the last module finished on this thread, after
+    /// its clean-up, for tests.
+    pub(crate) static LISTING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -211,6 +214,15 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// without one gets in its variant (`super::quad_mask_ps`).
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
+/// every other user-data read of a graphics stage adds it to its row
+/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
+/// row is one the driver cannot know when it compiles the program: NVIDIA
+/// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
+/// values for some reads of root constants at a row the code names, in pixel
+/// programs of mesh-shader pipelines (objects drawn black or flashing). The
+/// same rows read at an unknown row are always right.
+pub const USER_ZERO: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -243,6 +255,7 @@ pub(crate) struct Types {
     pub bind: Ty,
     pub cbuf_ret: Ty,
     pub res_ret: Ty,
+    pub res_ret_i32: Ty,
 }
 
 /// What a mesh shader declares beyond its thread-group size.
@@ -379,6 +392,7 @@ impl Shader {
         let bind = m.named_struct("dx.types.ResBind", vec![i32, i32, i32, i8]);
         let cbuf_ret = m.named_struct("dx.types.CBufRet.i32", vec![i32, i32, i32, i32]);
         let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32, f32, f32, f32, i32]);
+        let res_ret_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32, i32, i32, i32, i32]);
         let main_ty = m.func_ty(void, vec![]);
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
@@ -395,6 +409,7 @@ impl Shader {
                 bind,
                 cbuf_ret,
                 res_ret,
+                res_ret_i32,
             },
             pixel,
             inputs: Vec::new(),
@@ -466,6 +481,47 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        self.op_inner(block, name, attr, ret, opcode, args, true)
+    }
+
+    /// Calls `dx.op.rawBufferLoad.i32` (opcode 139) returning
+    /// `%dx.types.ResRet.i32`. When `proven_in_bounds` is true, the caller has
+    /// statically proved `byte_offset <= 0x7fff_ffc0`, so the Blackwell
+    /// `UMin(0x7fff_ffc0)` clamp is safely omitted.
+    pub fn raw_buffer_load_i32(
+        &mut self,
+        block: usize,
+        handle: V,
+        byte_offset: V,
+        mask: u8,
+        align: u32,
+        proven_in_bounds: bool,
+    ) -> V {
+        let iu = self.m.undef(self.t.i32);
+        let m = self.m.i8(mask);
+        let a = self.m.i32(align);
+        let ret = self.t.res_ret_i32;
+        self.op_inner(
+            block,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            ret,
+            139,
+            &[handle, byte_offset, iu, m, a],
+            !proven_in_bounds,
+        )
+    }
+
+    fn op_inner(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+        clamp: bool,
+    ) -> V {
         #[cfg(test)]
         record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
@@ -479,13 +535,17 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
+        // Only raw buffer opcodes (139/140, cap 0x7fff_ffc0) may omit the
+        // clamp when statically proven in bounds; typed ops (68/69, cap
+        // 0x07ff_ffff) and atomics (78/79) always stay clamped.
+        let clamp = clamp || !matches!(opcode, 139 | 140);
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
+            139 | 140 | 68 | 69 | 79 | 78 if clamp => {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
@@ -816,6 +876,8 @@ impl Shader {
                 }
             }
         }
+        #[cfg(test)]
+        LISTING.with(|l| l.replace(self.m.listing()));
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

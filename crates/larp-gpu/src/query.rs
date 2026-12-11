@@ -194,11 +194,21 @@ pub(crate) struct OnList {
     /// A title query is open on the list: its draws are told
     /// ([`drawn`]).
     open: std::sync::atomic::AtomicBool,
+    /// True once any occlusion query segment/open query was recorded on the
+    /// list since its last reset (even after `EndQuery` / `close` cleared `open`).
+    touched: std::sync::atomic::AtomicBool,
 }
 
 impl OnList {
     pub(crate) fn open(&self) -> bool {
         self.open.load(Ordering::Relaxed)
+    }
+    pub(crate) fn has_work(&self) -> bool {
+        self.open() || self.touched.load(Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    pub(crate) fn mark_touched_for_test(&self) {
+        self.touched.store(true, Ordering::Relaxed);
     }
     /// The list's steps name `answers` (a resolve's): held until its reset.
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
@@ -415,6 +425,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
     }
     let Some(heap) = occlusion(heap, index) else { return };
     let mut q = list.queries().state();
+    list.queries().touched.store(true, Ordering::Relaxed);
     q.hold(&heap.answers);
     q.end_segment(list);
     // Begun again while open: what it counted so far is not its answer.
@@ -456,6 +467,7 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
     }
     let Some(heap) = occlusion(heap, index) else { return };
     let mut q = list.queries().state();
+    list.queries().touched.store(true, Ordering::Relaxed);
     q.hold(&heap.answers);
     match q.open.iter().position(|o| Arc::ptr_eq(&o.answers, &heap.answers) && o.index == index) {
         None => {
@@ -546,7 +558,15 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
     }
     q.open = open;
     q.begin_segment(list);
+    list.queries().touched.store(true, Ordering::Relaxed);
     list.queries().open.store(true, Ordering::Relaxed);
+}
+
+/// Consume open query records while retaining the per-list vector allocation.
+fn drain_open<T>(open: &mut Vec<T>, mut finish: impl FnMut(T)) {
+    for item in open.drain(..) {
+        finish(item);
+    }
 }
 
 /// Before `list` closes: its open segment ends, queries still open get the
@@ -559,10 +579,14 @@ pub(crate) fn close(list: &crate::host::HostList) {
     }
     q.end_segment(list);
     list.queries().open.store(false, Ordering::Relaxed);
-    for o in std::mem::take(&mut q.open) {
+    drain_open(&mut q.open, |o| {
         count(C_OPEN_AT_CLOSE, 1);
-        list.defer_write(o.answers.answer(o.index) as *mut u8, crate::queue::Written::Own(OLD), 8);
-    }
+        list.defer_write(
+            o.answers.answer(o.index) as *mut u8,
+            crate::queue::Written::Own(OLD),
+            8,
+        );
+    });
     let used = q.used;
     for (i, chunk) in q.chunks.iter().enumerate() {
         let from = i as u32 * CHUNK;
@@ -585,6 +609,7 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     q.segment = None;
     q.open.clear();
     q.held.clear();
+    list.queries().touched.store(false, Ordering::Relaxed);
     list.queries().open.store(false, Ordering::Relaxed);
 }
 
@@ -713,4 +738,25 @@ pub(crate) fn report(frames: f64) {
         per(C_DRAWS_DROPPED),
         if shown.is_empty() { "none".to_owned() } else { shown.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::drain_open;
+
+    #[test]
+    fn draining_open_queries_keeps_the_vector_allocation() {
+        let mut open = Vec::with_capacity(8);
+        open.extend([1, 2, 3]);
+        let allocation = open.as_ptr();
+        let capacity = open.capacity();
+        let mut closed = Vec::new();
+
+        drain_open(&mut open, |query| closed.push(query));
+
+        assert_eq!(closed, [1, 2, 3]);
+        assert!(open.is_empty());
+        assert_eq!(open.as_ptr(), allocation);
+        assert_eq!(open.capacity(), capacity);
+    }
 }

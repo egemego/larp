@@ -6,6 +6,23 @@ type Size = (u32, u32);
 static SELECTED: OnceLock<Size> = OnceLock::new();
 static MAX_IMPLICIT: OnceLock<Size> = OnceLock::new();
 
+/// The output sizes the title's resolution setting offers (its choices,
+/// `LARP_RESOLUTION`'s and the F10 row's), set once at launch by the
+/// settings: what a message may tell a player to pick.
+static OFFERED: OnceLock<Vec<Size>> = OnceLock::new();
+
+/// Sets the sizes the resolution setting takes (once; later calls change
+/// nothing).
+pub fn set_output_sizes(sizes: &[(u32, u32)]) {
+    let _ = OFFERED.set(sizes.to_vec());
+}
+
+/// The sizes the resolution setting takes; empty until the settings set
+/// them.
+pub(crate) fn output_sizes() -> &'static [Size] {
+    OFFERED.get().map_or(&[], Vec::as_slice)
+}
+
 /// Set at launch only; the title's resolution setting requires a restart.
 pub fn set_present_size(width: u32, height: u32) {
     if width != 0 && height != 0 {
@@ -43,8 +60,8 @@ mod tests {
     fn menus_gameplay_and_hud_toggles_do_not_resize_an_explicit_output() {
         let hd = (1920, 1080);
         let uhd = (3840, 2160);
-        for output in [hd, (2560, 1440), uhd] {
-            for (scene, planes) in [(uhd, &[][..]), (hd, &[uhd][..]), (hd, &[][..])] {
+        for output in [hd, (2560, 1440), (3840, 1200), uhd] {
+            for (scene, planes) in [(uhd, &[][..]), (hd, &[uhd][..]), (hd, &[][..]), (output, &[uhd][..])] {
                 assert_eq!(resolve(Some(output), None, scene, planes.iter().copied()), output);
             }
         }

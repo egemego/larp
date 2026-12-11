@@ -6,6 +6,51 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+/// Smallest number of bytes left in a loose window at a read-only root view
+/// lookup without a size, since the previous memory report.
+pub(crate) struct RootWindowReach(AtomicU64);
+
+pub(crate) static ROOT_WINDOW_REACH: RootWindowReach = RootWindowReach::new();
+
+impl RootWindowReach {
+    const fn new() -> Self {
+        Self(AtomicU64::new(u64::MAX))
+    }
+
+    pub(crate) fn note(&self, window: bool, size: u64, left: u64) {
+        if window && size == 0 && left < self.0.load(Relaxed) {
+            self.0.fetch_min(left, Relaxed);
+        }
+    }
+
+    fn take(&self) -> Option<u64> {
+        let least = self.0.swap(u64::MAX, Relaxed);
+        (least != u64::MAX).then_some(least)
+    }
+}
+
+#[cfg(test)]
+mod root_window_tests {
+    use super::RootWindowReach;
+
+    #[test]
+    fn least_reach_only_counts_unsized_window_lookups_in_this_interval() {
+        let reach = RootWindowReach::new();
+        reach.note(false, 0, 4);
+        reach.note(true, 256, 8);
+        assert_eq!(reach.take(), None);
+
+        for left in [4 << 20, 300, 64 << 10] {
+            reach.note(true, 0, left);
+        }
+        assert_eq!(reach.take(), Some(300));
+        assert_eq!(reach.take(), None);
+
+        reach.note(true, 0, 1);
+        assert_eq!(reach.take(), Some(1));
+    }
+}
+
 /// Counters since the last line.
 pub(crate) enum C {
     Submissions,
@@ -337,11 +382,12 @@ pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
 /// Our own allocations alive now, by size of block (under 4 KiB, to 64 KiB,
 /// to 1 MiB, larger): bytes, then blocks. "Our own" is the Rust code of
 /// every crate in the process: in diagnostics builds [`Counting`] stands in
-/// front of the system's heap. The memory map's "process heap segments"
-/// hold the blocks under about half a megabyte of ours, of the graphics
-/// runtime and of the driver alike (3.5 GB in one run's gameplay, growing by
-/// some 2 MB a frame, and nothing said whose): this says which part is
-/// ours. Bigger blocks are allocations of their own in the map.
+/// front of the binary's allocator (mimalloc, whose arenas the memory map
+/// lists among the other private allocations of 1 MB and more). The map's
+/// "process heap segments" hold the graphics runtime's and the driver's
+/// blocks (before mimalloc, ours too: 3.5 GB in one run's gameplay, growing
+/// by some 2 MB a frame, and nothing said whose): this says which part is
+/// ours.
 static OWN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// The class of [`OWN`] a block of `size` bytes counts in.
@@ -393,24 +439,55 @@ fn big(at: *mut u8, size: usize, made: bool) {
     }
 }
 
-/// The sizes of our own big blocks alive, largest first, in MB.
-fn big_blocks() -> String {
-    let mut sizes: Vec<u64> = BIG_BYTES.iter().map(|b| b.load(Relaxed)).filter(|&b| b != 0).collect();
-    sizes.sort_unstable_by(|a, b| b.cmp(a));
-    let text: Vec<String> = sizes.iter().map(|b| format!("{:.2}", *b as f64 / (1 << 20) as f64)).collect();
-    if text.is_empty() { "none".into() } else { text.join(", ") }
+/// Take a fixed-size snapshot without allocating a temporary vector.
+fn snapshot<const N: usize>(values: &[AtomicU64; N]) -> [u64; N] {
+    std::array::from_fn(|i| values[i].load(Relaxed))
 }
 
-/// The system's allocator with every block counted in [`OWN`] (two atomic
-/// additions per allocation and per release: diagnostics builds only).
-struct Counting;
+/// Format the sizes of our own big blocks, largest first, in MB.
+fn format_big_blocks(values: &[u64; 64]) -> String {
+    use std::fmt::Write as _;
 
-// SAFETY: every call goes to the system's allocator unchanged; only
-// counters are kept beside it.
-unsafe impl std::alloc::GlobalAlloc for Counting {
+    let mut sizes = *values;
+    let mut len = 0;
+    for i in 0..sizes.len() {
+        if sizes[i] != 0 {
+            sizes[len] = sizes[i];
+            len += 1;
+        }
+    }
+    sizes[..len].sort_unstable_by(|a, b| b.cmp(a));
+    if len == 0 {
+        return "none".into();
+    }
+
+    let mut text = String::with_capacity(len * 24);
+    for (i, size) in sizes[..len].iter().enumerate() {
+        if i != 0 {
+            text.push_str(", ");
+        }
+        let _ = write!(&mut text, "{:.2}", *size as f64 / (1 << 20) as f64);
+    }
+    text
+}
+
+/// The sizes of our own big blocks alive, largest first, in MB.
+fn big_blocks() -> String {
+    format_big_blocks(&snapshot(&BIG_BYTES))
+}
+
+/// An allocator with every block counted in [`OWN`] (two atomic additions
+/// per allocation and per release: diagnostics builds only). The `larp`
+/// binary makes it its global allocator around mimalloc; a library never
+/// does, so the binary alone picks what stands behind it.
+pub struct Counting<A>(pub A);
+
+// SAFETY: every call goes to the inner allocator unchanged; only counters
+// are kept beside it.
+unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc(layout) };
+        let at = unsafe { self.0.alloc(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -420,7 +497,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let at = unsafe { self.0.alloc_zeroed(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -432,24 +509,26 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         own(layout.size(), false);
         big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
-        unsafe { std::alloc::System.dealloc(at, layout) };
+        unsafe { self.0.dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        // The old block's entry goes while `at` is still ours: once the
+        // inner realloc moves the block, another thread may be given `at`
+        // and record its own block there.
+        big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
-        if !moved.is_null() {
+        let moved = unsafe { self.0.realloc(at, layout, size) };
+        if moved.is_null() {
+            big(at, layout.size(), true);
+        } else {
             own(layout.size(), false);
             own(size, true);
-            big(at, layout.size(), false);
             big(moved, size, true);
         }
         moved
     }
 }
-
-#[global_allocator]
-static HEAP: Counting = Counting;
 
 /// The process's memory in bytes: in physical memory, and committed
 /// (private bytes).
@@ -673,17 +752,17 @@ fn log_memory() {
     let (free, left) = system_memory();
     let copies = crate::shadow::memory();
     let textures = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
-    let made: Vec<u64> = crate::host::MADE.iter().map(|m| m.load(Relaxed)).collect();
+    let made = snapshot(&crate::host::MADE);
     let windows = crate::shadow::windows();
     let textures_now = crate::resource::census();
     let census = textures_now.counts;
     let copies_made = crate::resource::COPIES_MADE.load(Relaxed);
-    let card = crate::host::host()
+    let card = crate::host::host_if_initialized()
         .and_then(|h| h.video_memory())
         .unwrap_or_default();
     // Everything the system says of the two memory groups, beside the
     // budget and use the lines below print.
-    if let Some(h) = crate::host::host() {
+    if let Some(h) = crate::host::host_if_initialized() {
         h.log_video_memory("with the memory line");
     }
     // What else holds memory: the map, on a thread of its own, with every
@@ -769,10 +848,10 @@ fn log_memory() {
     // What the line above leaves open: what is alive of the buffers "made
     // so far", what the windows hold and what holds them, and what our own
     // code has allocated.
-    let alive: Vec<u64> = crate::host::ALIVE.iter().map(|a| a.load(Relaxed)).collect();
+    let alive = snapshot(&crate::host::ALIVE);
     let window = crate::shadow::window_use();
     let views = crate::descriptor::views_kept();
-    let own: Vec<u64> = OWN.iter().map(|o| o.load(Relaxed)).collect();
+    let own = snapshot(&OWN);
     tracing::debug!(
         "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB, of them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload buffers: {} alive {:.0} MB; windows outside buffers: {:.0} MB of their pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap whose slot showed another copy than the one brought up to date: {}; distinct views kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {})",
         alive[0],
@@ -841,6 +920,10 @@ fn log_memory() {
         mb(crate::shadow::window_cover()),
         lists[3],
     );
+    match ROOT_WINDOW_REACH.take() {
+        Some(left) => tracing::debug!("memory, loose windows: unsized root CBV/SRV lookups had as few as {left} bytes left this interval"),
+        None => tracing::debug!("memory, loose windows: no unsized root CBV/SRV lookups this interval"),
+    }
 }
 
 /// Logs what the title textures' host copies are ([`crate::resource::Census`]):
@@ -1576,4 +1659,207 @@ fn log_threads(frames: f64) {
         fence[5] as f64 / 1e3 / fence[4].max(1) as f64,
         100.0 * fence[6] as f64 / fence[4].max(1) as f64,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout};
+
+    const MB: usize = 1 << 20;
+    /// Addresses the fake allocators hand out; never dereferenced.
+    const OLD: usize = 0x7100_0000_0000;
+    const NEW: usize = 0x7200_0000_0000;
+    const FILLER: usize = 0x7300_0000_0000;
+    /// The failing-realloc test's own addresses, apart from the above so
+    /// the tests may run side by side.
+    const FAIL_OLD: usize = 0x7400_0000_0000;
+    const FAIL_NEW: usize = 0x7500_0000_0000;
+
+    /// Empties, on drop (so also when an assertion fails), every entry at
+    /// the addresses a test made up; entries elsewhere are left alone.
+    struct Clears(&'static [usize]);
+
+    impl Drop for Clears {
+        fn drop(&mut self) {
+            for (place, bytes) in BIG_AT.iter().zip(&BIG_BYTES) {
+                if self.0.contains(&place.load(Relaxed)) {
+                    bytes.store(0, Relaxed);
+                    place.store(0, Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Hands out `self.0` for every allocation.
+    struct At(usize);
+
+    unsafe impl GlobalAlloc for At {
+        unsafe fn alloc(&self, _: Layout) -> *mut u8 {
+            self.0 as *mut u8
+        }
+        unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
+    }
+
+    /// Moves every block it reallocates to [`NEW`], and before returning
+    /// lets another allocation (as another thread's would) take the
+    /// address it just freed: 48 MiB at [`OLD`].
+    struct MovesAndReuses;
+
+    unsafe impl GlobalAlloc for MovesAndReuses {
+        unsafe fn alloc(&self, _: Layout) -> *mut u8 {
+            unreachable!()
+        }
+        unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
+        unsafe fn realloc(&self, _: *mut u8, _: Layout, _: usize) -> *mut u8 {
+            let reused = Layout::from_size_align(48 * MB, 8).unwrap();
+            // SAFETY: a fake allocator; nothing is dereferenced.
+            unsafe { Counting(At(OLD)).alloc(reused) };
+            NEW as *mut u8
+        }
+    }
+
+    /// A realloc that fails: returns null, leaving the block where it is.
+    struct Fails;
+
+    unsafe impl GlobalAlloc for Fails {
+        unsafe fn alloc(&self, _: Layout) -> *mut u8 {
+            unreachable!()
+        }
+        unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
+        unsafe fn realloc(&self, _: *mut u8, _: Layout, _: usize) -> *mut u8 {
+            std::ptr::null_mut()
+        }
+    }
+
+    /// The big-block entries at `at`, in bytes.
+    fn big_at(at: usize) -> Vec<u64> {
+        BIG_AT
+            .iter()
+            .zip(&BIG_BYTES)
+            .filter(|(p, _)| p.load(Relaxed) == at)
+            .map(|(_, b)| b.load(Relaxed))
+            .collect()
+    }
+
+    /// A realloc that moves a big block keeps the entry of a block made at
+    /// the old address after the inner allocator freed it, wherever in
+    /// the table that entry lands.
+    #[test]
+    fn realloc_moving_keeps_a_reused_address() {
+        let _clears = Clears(&[OLD, NEW, FILLER]);
+        let filler = Layout::from_size_align(32 * MB, 8).unwrap();
+        let old = Layout::from_size_align(64 * MB, 8).unwrap();
+        // SAFETY: fake allocators; nothing is dereferenced.
+        unsafe {
+            // A free slot before the moved block's, for the reuse to take.
+            Counting(At(FILLER)).alloc(filler);
+            let at = Counting(At(OLD)).alloc(old);
+            Counting(At(FILLER)).dealloc(FILLER as *mut u8, filler);
+            Counting(MovesAndReuses).realloc(at, old, 128 * MB);
+        }
+        assert_eq!(big_at(NEW), [(128 * MB) as u64]);
+        assert_eq!(big_at(OLD), [(48 * MB) as u64]);
+    }
+
+    /// A realloc whose inner allocator returns null leaves the block
+    /// alive at its old address, so its entry stays, size and address
+    /// unchanged, and nothing is recorded for a new block.
+    #[test]
+    fn realloc_that_fails_keeps_the_old_entry() {
+        let _clears = Clears(&[FAIL_OLD, FAIL_NEW]);
+        let old = Layout::from_size_align(64 * MB, 8).unwrap();
+        // SAFETY: fake allocators; nothing is dereferenced.
+        let failed = unsafe {
+            let at = Counting(At(FAIL_OLD)).alloc(old);
+            Counting(Fails).realloc(at, old, 128 * MB)
+        };
+        assert!(failed.is_null());
+        assert_eq!(big_at(FAIL_OLD), [(64 * MB) as u64]);
+        assert_eq!(big_at(FAIL_NEW), Vec::<u64>::new());
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::{format_big_blocks, snapshot};
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+
+    fn legacy_big_blocks(values: &[u64; 64]) -> String {
+        let mut sizes: Vec<u64> = values.iter().copied().filter(|&b| b != 0).collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        let text: Vec<String> = sizes
+            .iter()
+            .map(|b| format!("{:.2}", *b as f64 / (1 << 20) as f64))
+            .collect();
+        if text.is_empty() {
+            "none".into()
+        } else {
+            text.join(", ")
+        }
+    }
+
+    #[test]
+    fn snapshots_read_fixed_counter_arrays() {
+        let counters: [AtomicU64; 8] =
+            std::array::from_fn(|i| AtomicU64::new((i as u64 + 1) * 10));
+        assert_eq!(
+            snapshot(&counters),
+            [10, 20, 30, 40, 50, 60, 70, 80]
+        );
+    }
+
+    #[test]
+    fn fixed_big_block_formatter_matches_legacy_output() {
+        let values: [u64; 64] = std::array::from_fn(|i| match i % 4 {
+            0 => 0,
+            1 => (i as u64 + 1) * (1 << 20),
+            2 => (i as u64 + 3) * (1 << 19),
+            _ => 0,
+        });
+        assert_eq!(format_big_blocks(&values), legacy_big_blocks(&values));
+        assert_eq!(format_big_blocks(&[0; 64]), "none");
+    }
+
+    /// Run with `cargo test -p larp-gpu --features diagnostics --lib copystat::snapshot_tests::benchmark_memory_log_snapshots -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "synthetic A/B microbenchmark"]
+    fn benchmark_memory_log_snapshots() {
+        const ITERATIONS: usize = 50_000;
+        let counters: [AtomicU64; 8] =
+            std::array::from_fn(|i| AtomicU64::new(i as u64));
+        let values: [u64; 64] = std::array::from_fn(|i| {
+            if i % 3 == 0 {
+                0
+            } else {
+                (i as u64 + 1) << 20
+            }
+        });
+
+        let started = Instant::now();
+        for _ in 0..ITERATIONS {
+            let old: Vec<u64> = counters
+                .iter()
+                .map(|value| value.load(std::sync::atomic::Ordering::Relaxed))
+                .collect();
+            std::hint::black_box(old);
+            std::hint::black_box(legacy_big_blocks(&values));
+        }
+        let allocating = started.elapsed();
+
+        let started = Instant::now();
+        for _ in 0..ITERATIONS {
+            std::hint::black_box(snapshot(&counters));
+            std::hint::black_box(format_big_blocks(&values));
+        }
+        let reused = started.elapsed();
+        eprintln!(
+            "memory-log snapshot A/B ({ITERATIONS} iterations): Vec + per-value Strings={allocating:?}; fixed arrays + one output String={reused:?}"
+        );
+        assert!(
+            reused < allocating,
+            "fixed snapshots should avoid temporary allocation overhead"
+        );
+    }
 }

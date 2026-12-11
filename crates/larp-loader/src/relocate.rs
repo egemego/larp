@@ -123,7 +123,7 @@ unsafe fn layout(base: usize) -> Option<Layout> {
         let end = at + size as usize;
         while at + 8 <= end {
             let (page, block) = (u32_at(at), u32_at(at + 4) as usize);
-            if block < 8 {
+            if block < 8 || at + block > end {
                 break;
             }
             for e in (at + 8..at + block).step_by(2) {
@@ -266,18 +266,18 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
                 let offsets = decoder.get_constant_offsets(ins);
                 if ins.is_ip_rel_memory_operand() {
                     let to = ins.ip_rel_memory_address().wrapping_sub(base as u64);
-                    if let Some(range) = u32::try_from(to).ok().and_then(|to| holder(&ranges, to)) {
-                        if offsets.displacement_size() == 4 {
-                            sites.push(Site { field: rva + offsets.displacement_offset() as u32, range });
-                            counts[range] += 1;
-                        }
+                    if let Some(range) = u32::try_from(to).ok().and_then(|to| holder(&ranges, to))
+                        && offsets.displacement_size() == 4
+                    {
+                        sites.push(Site { field: rva + offsets.displacement_offset() as u32, range });
+                        counts[range] += 1;
                     }
                 } else if ins.memory_base() != Register::None || ins.memory_index() != Register::None {
                     let displacement = ins.memory_displacement64();
-                    if offsets.displacement_size() == 4 {
-                        if let Some(range) = holder(&ranges, displacement as u32) {
-                            image_relative.get_or_insert((rva, range));
-                        }
+                    if offsets.displacement_size() == 4
+                        && let Some(range) = holder(&ranges, displacement as u32)
+                    {
+                        image_relative.get_or_insert((rva, range));
                     }
                 }
             });
@@ -424,4 +424,166 @@ pub unsafe fn function_ends(base: usize, starts: &[u32]) -> Vec<Option<u32>> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal PE32+ image whose base relocation directory sits at the
+    /// very end of the buffer: one block header `{PageAddress: 0, Size:
+    /// 4096}` followed by bytes that decode as `IMAGE_REL_BASED_DIR64`
+    /// entries. The block's declared size runs far past the end of the
+    /// directory (and of the buffer); only the block-size bound keeps the
+    /// walk from reading those bytes as relocation entries.
+    fn overrun_image() -> Vec<u8> {
+        let reloc_rva = 0x1000u32;
+        let dir_rva = reloc_rva + 8;
+        let size = dir_rva + 8;
+        let mut bytes = vec![0u8; size as usize];
+        // DOS header: MZ, and the PE offset at 0x3C.
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        let pe = 0x80usize;
+        bytes[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        // PE signature and file header: PE32+ magic, one section, optional
+        // header of 112 bytes (no data directories past the 16).
+        bytes[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        bytes[pe + 4..pe + 6].copy_from_slice(&0x8664u16.to_le_bytes()); // machine
+        bytes[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // sections
+        bytes[pe + 20..pe + 22].copy_from_slice(&112u16.to_le_bytes()); // optional size
+        let optional = pe + 24;
+        bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // magic
+        // Data directory 5 (base relocations): RVA and size, at the end.
+        let d = optional + 112 + 8 * 5;
+        bytes[d..d + 4].copy_from_slice(&reloc_rva.to_le_bytes());
+        bytes[d + 4..d + 8].copy_from_slice(&8u32.to_le_bytes());
+        // The relocation block: page 0, size 4096 — past the directory.
+        bytes[reloc_rva as usize..reloc_rva as usize + 4].copy_from_slice(&0u32.to_le_bytes());
+        bytes[reloc_rva as usize + 4..reloc_rva as usize + 8].copy_from_slice(&4096u32.to_le_bytes());
+        // Trailing bytes the walk must not read: entry>>12 == 10 (DIR64).
+        for i in 0..(size as usize - reloc_rva as usize - 8) / 2 {
+            let at = reloc_rva as usize + 8 + 2 * i;
+            bytes[at..at + 2].copy_from_slice(&0xA000u16.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn layout_stops_at_the_relocation_directory_end() {
+        let bytes = overrun_image();
+        let base = bytes.as_ptr() as usize;
+        // SAFETY: the buffer holds the minimal PE32+ image above; the walk
+        // reads only inside it once the block-size bound holds.
+        let layout = unsafe { layout(base) }.expect("headers");
+        assert!(
+            layout.pointers.is_empty(),
+            "walked past the relocation directory: {:?}",
+            layout.pointers
+        );
+    }
+
+    #[test]
+    fn search_accepts_an_image_with_an_overlong_relocation_block() {
+        // A larger image whose moved range at 0x2000 is mapped: the block
+        // names page 0x2000, so the phantom entry the unbounded walk
+        // collects at the directory's end points into the moved range.
+        let mut bytes = vec![0u8; 0x3000];
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        let pe = 0x80usize;
+        bytes[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        bytes[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        bytes[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // sections
+        bytes[pe + 20..pe + 22].copy_from_slice(&112u16.to_le_bytes()); // optional size
+        let optional = pe + 24;
+        bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // magic
+        let d = optional + 112 + 8 * 5;
+        bytes[d..d + 4].copy_from_slice(&0x1000u32.to_le_bytes()); // reloc RVA
+        bytes[d + 4..d + 8].copy_from_slice(&8u32.to_le_bytes()); // directory size
+        bytes[0x1000..0x1004].copy_from_slice(&0x2000u32.to_le_bytes()); // block page
+        bytes[0x1004..0x1008].copy_from_slice(&4096u32.to_le_bytes()); // block size
+        bytes[0x1008..0x100A].copy_from_slice(&0xA000u16.to_le_bytes()); // DIR64 entry
+        let base = bytes.as_ptr() as usize;
+        // The absolute pointer the image would hold at 0x2000: it names the
+        // moved range itself, so a phantom relocation entry at 0x2000 makes
+        // the search reject the move with a spurious `MoveError::Pointer`.
+        bytes[0x2000..0x2008].copy_from_slice(&((base + 0x2000) as u64).to_le_bytes());
+        let moved = [Moved {
+            rva: 0x2000,
+            len: 0x100,
+            room: 0x100,
+            sites: 0,
+            extra: &[],
+            fields: &[],
+        }];
+        // SAFETY: the buffer holds the minimal PE32+ image above, and the
+        // walk reads only inside it once the block-size bound holds.
+        let result = unsafe { search(base, &moved) };
+        // Pre-fix the walk reads the entry past the directory and collects
+        // the phantom pointer at 0x2000, whose value lands in the moved
+        // range: a spurious `MoveError::Pointer` rejection.
+        assert!(result.is_ok(), "spurious rejection: {result:?}");
+    }
+
+    /// A minimal PE32+ image with one executable section at `0x1000` holding `code`.
+    fn code_image(code: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x3000];
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        let pe = 0x80usize;
+        bytes[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        bytes[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        bytes[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // sections
+        bytes[pe + 20..pe + 22].copy_from_slice(&240u16.to_le_bytes()); // optional size
+        let optional = pe + 24;
+        bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // PE32+
+        let sec = optional + 240;
+        bytes[sec + 8..sec + 12].copy_from_slice(&(code.len() as u32).to_le_bytes()); // VirtualSize
+        bytes[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        bytes[sec + 36..sec + 40].copy_from_slice(&0x2000_0000u32.to_le_bytes()); // IMAGE_SCN_MEM_EXECUTE
+        bytes[0x1000..0x1000 + code.len()].copy_from_slice(code);
+        bytes
+    }
+
+    #[test]
+    fn search_records_rip_relative_disp32_site() {
+        // `mov rax, [rip + 0x0FF9]; ret` -> target 0x1007 + 0x0FF9 = 0x2000, disp32 at 0x1003.
+        let bytes = code_image(&[0x48, 0x8B, 0x05, 0xF9, 0x0F, 0x00, 0x00, 0xC3]);
+        let base = bytes.as_ptr() as usize;
+        let moved = [Moved {
+            rva: 0x2000,
+            len: 0x100,
+            room: 0x100,
+            sites: 1,
+            extra: &[],
+            fields: &[],
+        }];
+        // SAFETY: `bytes` holds a valid minimal PE32+ image with executable bytes at 0x1000.
+        let (sites, lowest, highest, _) = unsafe { search(base, &moved) }.expect("search");
+        assert_eq!((lowest, highest), (0x2000, 0x2100));
+        assert_eq!(sites.len(), 1);
+        assert_eq!((sites[0].field, sites[0].range), (0x1003, 0));
+    }
+
+    #[test]
+    fn search_rejects_image_relative_disp32_operand() {
+        // `mov rax, [rcx + 0x2000]; ret` -> disp32 0x2000 lands inside the moved range.
+        let bytes = code_image(&[0x48, 0x8B, 0x81, 0x00, 0x20, 0x00, 0x00, 0xC3]);
+        let base = bytes.as_ptr() as usize;
+        let moved = [Moved {
+            rva: 0x2000,
+            len: 0x100,
+            room: 0x100,
+            sites: 0,
+            extra: &[],
+            fields: &[],
+        }];
+        // SAFETY: `bytes` holds a valid minimal PE32+ image with executable bytes at 0x1000.
+        let result = unsafe { search(base, &moved) };
+        assert!(
+            matches!(result, Err(MoveError::ImageRelative(0x1000, 0))),
+            "expected MoveError::ImageRelative(0x1000, 0), got {result:?}"
+        );
+    }
 }

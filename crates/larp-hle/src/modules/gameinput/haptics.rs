@@ -72,6 +72,7 @@ static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
@@ -195,13 +196,29 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
     }
 }
 
+/// The actuator gain's range in dB, for the variable and the F10 row alike.
+const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
+
+/// The linear actuator gain for `db`, clamped to [`GAIN_DB_RANGE`]; `None`
+/// for NaN or an infinity.
+fn linear_gain(db: f32) -> Option<f32> {
+    db.is_finite().then(|| 10f32.powf(db.clamp(*GAIN_DB_RANGE.start(), *GAIN_DB_RANGE.end()) / 20.0))
+}
+
+/// The start gain from `LARP_HAPTICS_GAIN_DB`'s text: [`DEFAULT_GAIN_DB`]
+/// when it is unset or not a number, and clamped like the F10 row, so a
+/// value such as `40` cannot turn every effect into a clipped full-strength
+/// buzz.
+fn gain_from_text(text: Option<&str>) -> f32 {
+    let db = text.and_then(|v| v.trim().parse::<f32>().ok()).filter(|db| db.is_finite());
+    if let Some(db) = db.filter(|db| !GAIN_DB_RANGE.contains(db)) {
+        tracing::warn!(db, "LARP_HAPTICS_GAIN_DB is outside -24..+24 dB; clamped");
+    }
+    db.and_then(linear_gain).unwrap_or_else(|| 10f32.powf(DEFAULT_GAIN_DB / 20.0))
+}
+
 fn gain_from_env() -> f32 {
-    let db = std::env::var("LARP_HAPTICS_GAIN_DB")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|db| db.is_finite())
-        .unwrap_or(DEFAULT_GAIN_DB);
-    10f32.powf(db / 20.0)
+    gain_from_text(std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref())
 }
 
 /// The `PadHaptics` group, once the title has made it.
@@ -343,10 +360,69 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
 /// on USB replug instead of waiting out the 3-second retry sleep.
 #[cfg(windows)]
 pub(super) fn on_playstation_connected() {
-    if HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
+    if HOOKED.load(Ordering::Acquire)
+        && !STOPPING.load(Ordering::Acquire)
+        && !LIVE_DISABLED.load(Ordering::Acquire)
+    {
         start_player();
         wake_player();
     }
+}
+
+/// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
+pub(super) fn set_gain_db(db: f32) {
+    if let Some(linear) = linear_gain(db) {
+        GAIN.store(linear.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Whether the PadHaptics mixer hook is installed (so live toggling is available).
+#[cfg(windows)]
+pub(super) fn is_hooked() -> bool {
+    HOOKED.load(Ordering::Acquire)
+}
+
+/// Applies a live USB PadHaptics mode (`"0"`, `"1"`, or `"auto"`) from the F10
+/// menu. Returns `true` if applied immediately, or `false` if the mixer hook
+/// was disabled at startup (requires restart).
+#[cfg(windows)]
+pub(super) fn set_live_mode(mode: &str) -> bool {
+    if !HOOKED.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire) {
+        return false;
+    }
+    match parse_haptics_setting(Some(mode)) {
+        HapticsSetting::Off => {
+            LIVE_DISABLED.store(true, Ordering::Release);
+            ACTIVE.store(false, Ordering::Release);
+            if let Some(ring) = lock().as_mut() {
+                ring.clear();
+            }
+        }
+        HapticsSetting::ForceOn => {
+            LIVE_DISABLED.store(false, Ordering::Release);
+            if PLAYER_STARTED.load(Ordering::Acquire) {
+                ACTIVE.store(true, Ordering::Release);
+            } else {
+                start_player();
+            }
+        }
+        HapticsSetting::Auto => {
+            LIVE_DISABLED.store(false, Ordering::Release);
+            if super::playstation::present() {
+                if PLAYER_STARTED.load(Ordering::Acquire) {
+                    ACTIVE.store(true, Ordering::Release);
+                } else {
+                    start_player();
+                }
+            } else {
+                ACTIVE.store(false, Ordering::Release);
+                if let Some(ring) = lock().as_mut() {
+                    ring.clear();
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Stops ring capture and signals the WASAPI player thread to stop on exit.
@@ -366,10 +442,22 @@ pub(super) fn player_started_for_test() -> bool {
     PLAYER_STARTED.load(Ordering::Acquire)
 }
 
+/// Returns the start/stop statics to their fresh-process values, so a test
+/// that started the player or captured frames leaves no latch behind:
+/// `PLAYER_STARTED` is `start_player`'s once-gate, `LOG` is the cached
+/// `LARP_HAPTICS_LOG` switch and `DESCRIBED` its one-shot first-frame
+/// latch, and the ring is dropped (not merely cleared as in `stop`) so
+/// its frame/drop/peak counters reset too. Hook-install state
+/// (`HOOKED`/`IMAGE`/`TRAMPOLINE`) is left alone: there is no unhook path.
 #[cfg(all(windows, test))]
 pub(super) fn reset_for_test() {
-    STOPPING.store(false, Ordering::Release);
+    PLAYER_STARTED.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
+    LIVE_DISABLED.store(false, Ordering::Release);
+    STOPPING.store(false, Ordering::Release);
+    LOG.store(false, Ordering::Release);
+    DESCRIBED.store(false, Ordering::Release);
+    *lock() = None;
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
@@ -862,5 +950,66 @@ mod tests {
         assert_eq!(parse_haptics_setting(Some("1")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
+    }
+
+    #[test]
+    fn live_gain_updates_linear_scale_and_clamps() {
+        set_gain_db(0.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.0).abs() < 1e-5);
+        set_gain_db(6.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.995_262).abs() < 1e-4);
+        set_gain_db(100.0);
+        let max_scale = 10f32.powf(24.0 / 20.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - max_scale).abs() < 1e-4);
+        set_gain_db(-100.0);
+        let min_scale = 10f32.powf(-24.0 / 20.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
+        set_gain_db(f32::NAN);
+        set_gain_db(f32::INFINITY);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_start_gain_is_clamped_like_the_live_one() {
+        let db = |db: f32| 10f32.powf(db / 20.0);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(close(gain_from_text(Some("40")), db(24.0)));
+        assert!(close(gain_from_text(Some("-100")), db(-24.0)));
+        assert!(close(gain_from_text(Some(" 8 ")), db(8.0)));
+        assert!(close(gain_from_text(Some("0")), 1.0));
+        for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
+            assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
+        }
+    }
+
+    // No seam runs start_player without spawning the real WASAPI player
+    // thread (which enumerates audio endpoints and retries until STOPPING),
+    // so this drives the statics its start/stop/capture paths mutate
+    // directly, like live_gain_updates_linear_scale_and_clamps drives GAIN.
+    #[cfg(windows)]
+    #[test]
+    fn reset_for_test_clears_the_player_latch_log_latches_and_ring() {
+        PLAYER_STARTED.store(true, Ordering::Release);
+        ACTIVE.store(true, Ordering::Release);
+        LIVE_DISABLED.store(true, Ordering::Release);
+        STOPPING.store(true, Ordering::Release);
+        LOG.store(true, Ordering::Release);
+        DESCRIBED.store(true, Ordering::Release);
+        *lock() = Some(Ring::new(4));
+        lock().as_mut().unwrap().push(&[1.0], &[2.0]);
+
+        reset_for_test();
+
+        assert!(!player_started_for_test());
+        assert!(!ACTIVE.load(Ordering::Acquire));
+        assert!(!LIVE_DISABLED.load(Ordering::Acquire));
+        assert!(!STOPPING.load(Ordering::Acquire));
+        assert!(!LOG.load(Ordering::Acquire));
+        assert!(!DESCRIBED.load(Ordering::Acquire));
+        assert!(lock().is_none(), "the ring must return to its fresh None");
+        // start_player's once-gate swaps PLAYER_STARTED and early-returns
+        // when it was already true; after a reset it must admit a start.
+        assert!(!PLAYER_STARTED.swap(true, Ordering::AcqRel));
+        reset_for_test();
     }
 }

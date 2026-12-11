@@ -103,6 +103,7 @@ pub fn report_crashes() {
         unsafe { report_unhandled(info) };
         EXCEPTION_CONTINUE_SEARCH
     }
+    crate::console_insn::configure();
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -129,8 +130,11 @@ const FATAL: [i32; 6] = [
 /// line at `rax`; `monitorx`/`mwaitx` (`0f 01 fa`/`fb`) are wait hints, so
 /// a spin loop around them works with mwaitx as a yield.
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
-    // SAFETY: the system passes valid exception pointers; the faulting
-    // instruction's bytes are readable, as the CPU just fetched them.
+    // SAFETY: the system passes valid exception pointers. The faulting
+    // instruction's first byte was readable when the CPU fetched it, and
+    // with it the rest of its page; that it still is rests on the title
+    // not unmapping or protecting code another of its threads is running
+    // (as `console_insn::emulate`, which reads it first, rests on it).
     unsafe {
         let record = &*(*info).ExceptionRecord;
         let context = &mut *(*info).ContextRecord;
@@ -138,39 +142,36 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
             return false;
         }
         let code = context.Rip as *const u8;
-        match code.cast::<[u8; 3]>().read_unaligned() {
-            [0x0f, 0x01, 0xfc] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
+        // Only bytes inside the faulting instruction's page are read, by
+        // every form below: the next page may not be mapped, and an
+        // instruction the CPU refused may be one byte long.
+        let room = 0x1000 - (context.Rip as usize & 0xfff);
+        let mut bytes = [0u8; 32];
+        let n = room.min(bytes.len());
+        std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
+        match bytes[..n] {
+            [0x0f, 0x01, 0xfc, ..] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
+            [0x0f, 0x01, 0xfa, ..] => {}
+            [0x0f, 0x01, 0xfb, ..] => std::thread::yield_now(),
             _ => {
-                // Only bytes inside the faulting instruction's page are read: the next page may
-                // not be mapped.
-                let room = 0x1000 - (context.Rip as usize & 0xfff);
-                let mut bytes = [0u8; 32];
-                let n = room.min(bytes.len());
-                std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
-                if let Some(pass) = clwb_loop(&bytes[..n]) {
+                if let Some(pass) = clwb_loop(&bytes[..n])
+                    && let Some(end) =
+                        clwb_loop_end(*gpr(context, pass.base), *gpr(context, pass.limit))
+                {
                     // A whole write-back loop in one exception (see `clwb_loop`).
                     let limit = *gpr(context, pass.limit);
-                    let base = gpr(context, pass.base);
-                    *base = if *base <= limit {
-                        base.wrapping_add(((limit - *base) / 64 + 1) * 64)
-                    } else {
-                        base.wrapping_add(64)
-                    };
-                    let flags = cmp_flags(*base, limit);
+                    *gpr(context, pass.base) = end;
+                    let flags = cmp_flags(end, limit);
                     context.EFlags = context.EFlags & !CMP_FLAGS | flags;
                     context.Rip += pass.len as u64;
                     return true;
                 }
-                if n >= 15
-                    && let Some(len) = clwb_len(bytes[..15].try_into().unwrap_or([0; 15]))
-                {
+                if let Some(len) = clwb_len(&bytes[..n]) {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
                     context.Rip += len as u64;
                     return true;
                 }
-                let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
+                let Some(len) = sse4a(&bytes[..n], &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
                 context.Rip += len as u64;
@@ -183,13 +184,14 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
 }
 
 /// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before
-/// Ice Lake lack: its length, or `None` for any other instruction.
-fn clwb_len(code: [u8; 15]) -> Option<usize> {
-    let at = if code[1] & 0xf0 == 0x40 { 2 } else { 1 };
-    if code[0] != 0x66 || code[at] != 0x0f || code[at + 1] != 0xae {
+/// Ice Lake lack: its length, or `None` for any other instruction or one
+/// that does not end inside `code` (the bytes read of the faulting page).
+fn clwb_len(code: &[u8]) -> Option<usize> {
+    let at = if *code.get(1)? & 0xf0 == 0x40 { 2 } else { 1 };
+    if *code.first()? != 0x66 || code.get(at..at + 2)? != [0x0f, 0xae] {
         return None;
     }
-    let modrm = code[at + 2];
+    let modrm = *code.get(at + 2)?;
     let (mode, rm) = (modrm >> 6, modrm & 7);
     if mode == 3 || (modrm >> 3) & 7 != 6 {
         return None;
@@ -197,7 +199,7 @@ fn clwb_len(code: [u8; 15]) -> Option<usize> {
     let mut len = at + 3;
     let mut base = rm;
     if rm == 4 {
-        base = code[len] & 7;
+        base = *code.get(len)? & 7;
         len += 1;
     }
     len += match mode {
@@ -206,7 +208,7 @@ fn clwb_len(code: [u8; 15]) -> Option<usize> {
         2 => 4,
         _ => 0,
     };
-    Some(len)
+    (len <= code.len()).then_some(len)
 }
 
 /// A `clwb` write-back loop as the title's compilers build it, one cache line a
@@ -227,6 +229,19 @@ struct ClwbLoop {
     limit: u8,
     /// Bytes from `clwb` to the instruction after `jbe`.
     len: usize,
+}
+
+/// The `base` a [`clwb_loop`] leaves when it ends without `add base, 0x40`
+/// carrying past `u64::MAX`, or `None` if it would (the loop is then left to
+/// the processor, its `clwb` done alone).
+fn clwb_loop_end(base: u64, limit: u64) -> Option<u64> {
+    let step = if base <= limit {
+        ((limit - base) / 64 + 1).checked_mul(64)?
+    } else {
+        64
+    };
+    let end = base.checked_add(step)?;
+    (end > limit).then_some(end)
 }
 
 fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
@@ -302,28 +317,32 @@ fn cmp_flags(a: u64, b: u64) -> u32 {
 const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
-/// the saved XMM registers; returns the instruction's length.
-unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
-    // SAFETY: the caller's code bytes are readable up to the instruction's end.
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let prefix = b(0);
-    let (rex, at) = if b(1) & 0xf0 == 0x40 {
-        (b(1), 2)
+/// the saved XMM registers; returns the instruction's length, or `None`
+/// for any other instruction or one that does not end inside `code` (the
+/// bytes read of the faulting page).
+fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
+    let b = |i: usize| code.get(i).copied();
+    let prefix = b(0)?;
+    if !matches!(prefix, 0x66 | 0xf2) {
+        return None;
+    }
+    let (rex, at) = if b(1)? & 0xf0 == 0x40 {
+        (b(1)?, 2)
     } else {
         (0, 1)
     };
-    if !matches!(prefix, 0x66 | 0xf2) || b(at) != 0x0f || !matches!(b(at + 1), 0x78 | 0x79) {
+    if b(at)? != 0x0f || !matches!(b(at + 1)?, 0x78 | 0x79) {
         return None;
     }
-    let modrm = b(at + 2);
+    let modrm = b(at + 2)?;
     if modrm >> 6 != 3 {
         return None;
     }
     let dst = usize::from((modrm >> 3) & 7 | (rex & 4) << 1);
     let src = usize::from(modrm & 7 | (rex & 1) << 3);
-    let immediate = b(at + 1) == 0x78;
+    let immediate = b(at + 1)? == 0x78;
     let (fields, len) = if immediate {
-        ((b(at + 3), b(at + 4)), at + 5)
+        ((b(at + 3)?, b(at + 4)?), at + 5)
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
         let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
@@ -347,9 +366,18 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: the system passes a valid EXCEPTION_POINTERS structure.
+    let pointers = unsafe { &*info };
+    if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
-    // SAFETY: the system passes valid exception pointers.
-    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
+    // SAFETY: the system passed a non-null exception record above.
+    if unsafe { (*pointers.ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
         // SAFETY: the faulting thread's context, for the exception being dispatched.
         let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
         if r != 0 {
@@ -417,6 +445,77 @@ unsafe fn instruction_bytes(at: usize) -> String {
     hex.join(" ")
 }
 
+/// Reads a `u32` only when `[at, at + 4)` is committed readable memory.
+fn read_u32_if_readable(at: usize) -> Option<u32> {
+    if at == 0 || !readable(at, size_of::<u32>()) {
+        return None;
+    }
+    // SAFETY: `[at, at + 4)` is committed readable memory per `readable`.
+    Some(unsafe { (at as *const u32).read_unaligned() })
+}
+
+/// Reads a `usize` only when `[at, at + size_of::<usize>())` is committed
+/// readable memory.
+fn read_usize_if_readable(at: usize) -> Option<usize> {
+    if at == 0 || !readable(at, size_of::<usize>()) {
+        return None;
+    }
+    // SAFETY: `[at, at + size_of::<usize>())` is committed readable memory per `readable`.
+    Some(unsafe { (at as *const usize).read_unaligned() })
+}
+
+/// Reads a NUL-terminated byte string up to `max_len` bytes, checking
+/// page-by-page with [`readable`] so short strings near page boundaries work
+/// while dangling or unterminated pointers never fault inside the crash
+/// handler.
+fn read_cstr_if_readable(at: usize, max_len: usize) -> Option<String> {
+    if at == 0 || max_len == 0 {
+        return None;
+    }
+    let mut cur = at;
+    let mut buf = Vec::new();
+    while buf.len() < max_len {
+        let remain = max_len - buf.len();
+        let room_in_page = 0x1000 - (cur & 0xfff);
+        let take = remain.min(room_in_page);
+        if !readable(cur, take) {
+            return None;
+        }
+        // SAFETY: `[cur, cur + take)` is committed readable memory per `readable`.
+        let slice = unsafe { std::slice::from_raw_parts(cur as *const u8, take) };
+        if let Some(nul) = slice.iter().position(|&b| b == 0) {
+            buf.extend_from_slice(&slice[..nul]);
+            return Some(String::from_utf8_lossy(&buf).into_owned());
+        }
+        buf.extend_from_slice(slice);
+        cur = cur.checked_add(take)?;
+    }
+    Some(format!("{}...", String::from_utf8_lossy(&buf)))
+}
+
+/// Reads the title TLS slot for `index` and its `+0x180..+0x1d0` diagnostic
+/// words only when both the TLS pointer slot and the block are readable.
+fn read_tls_block_words(array: usize, index: u32) -> Option<(usize, [u64; 10])> {
+    let slot = (array != 0)
+        .then(|| {
+            usize::try_from(index)
+                .ok()
+                .and_then(|i| i.checked_mul(size_of::<usize>()))
+                .and_then(|off| array.checked_add(off))
+        })
+        .flatten()?;
+    let block = read_usize_if_readable(slot)?;
+    if block == 0 || block.checked_add(0x1D0).is_none() || !readable(block, 0x1D0) {
+        return None;
+    }
+    let mut words = [0u64; 10];
+    for (i, word) in words.iter_mut().enumerate() {
+        // SAFETY: `[block, block + 0x1D0)` is committed readable memory per `readable`.
+        *word = unsafe { ((block + 0x180 + i * 8) as *const u64).read_unaligned() };
+    }
+    Some((block, words))
+}
+
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
 const CPP_EXCEPTION: i32 = 0xE06D_7363_u32 as i32;
 const CPP_MAGIC: usize = 0x1993_0520;
@@ -427,59 +526,115 @@ const CPP_MAGIC: usize = 0x1993_0520;
 ///
 /// # Safety
 /// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
-unsafe fn thrown(p: &[usize]) -> String {
-    // SAFETY: the throw's ThrowInfo, its RVAs relative to `p[3]`: catchable
-    // type array at +12 (count, then type RVAs), each type's descriptor at
-    // +4, whose decorated name starts at +16; the object is at `p[1]`.
-    unsafe {
-        let rva = |at: usize| (at as *const u32).read_unaligned() as usize;
-        let types = p[3] + rva(p[2] + 12);
-        let name = |i: usize| {
-            let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
-            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char)
-                .to_string_lossy()
-        };
-        let first = name(0);
-        let value = match &*first {
-            // int, unsigned, long (HRESULT), unsigned long
-            ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
-                format!(" = {:#010x}", (p[1] as *const u32).read_unaligned())
-            }
-            // std::exception keeps its message after the table pointer.
-            _ if (0..rva(types)).any(|i| name(i) == ".?AVexception@std@@") => {
-                let message = (p[1] as *const *const std::ffi::c_char).add(1).read();
-                if message.is_null() {
-                    String::new()
-                } else {
-                    format!(": {}", std::ffi::CStr::from_ptr(message).to_string_lossy())
-                }
-            }
-            _ => String::new(),
-        };
-        format!("{first}{value}")
+unsafe fn thrown(p: &[usize]) -> Option<String> {
+    if p.len() < 4 || p[0] != CPP_MAGIC || p[2] == 0 || p[3] == 0 {
+        return None;
     }
+
+    // A corrupted count must not make the crash handler walk an unbounded
+    // array while the process is already failing.
+    const MAX_CATCHABLE_TYPES: usize = 64;
+    let rva = |at: usize| -> Option<usize> {
+        let value = read_u32_if_readable(at)? as usize;
+        (value != 0).then_some(value)
+    };
+
+    let types = p[3].checked_add(rva(p[2].checked_add(12)?)?)?;
+    let count = read_u32_if_readable(types)? as usize;
+    if count == 0 || count > MAX_CATCHABLE_TYPES {
+        return None;
+    }
+
+    let name = |i: usize| -> Option<String> {
+        let entry = types.checked_add(4usize.checked_add(i.checked_mul(4)?)?)?;
+        let catchable = p[3].checked_add(rva(entry)?)?;
+        let descriptor = p[3].checked_add(rva(catchable.checked_add(4)?)?)?;
+        let at = descriptor.checked_add(16)?;
+        read_cstr_if_readable(at, 256)
+    };
+
+    // Do not read the first entry until the array's count has been checked.
+    let first = name(0)?;
+    let value = match first.as_str() {
+        // int, unsigned, long (HRESULT), unsigned long
+        ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
+            if let Some(value) = read_u32_if_readable(p[1]) {
+                format!(" = {value:#010x}")
+            } else {
+                String::new()
+            }
+        }
+        // std::exception keeps its message after the table pointer.
+        _ if (0..count).any(|i| name(i).as_deref() == Some(".?AVexception@std@@")) => {
+            if let Some(at) = (p[1] != 0).then(|| p[1].checked_add(size_of::<usize>())).flatten()
+                && let Some(message) = read_usize_if_readable(at)
+                && let Some(text) = read_cstr_if_readable(message, 512)
+            {
+                format!(": {text}")
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    };
+    Some(format!("{first}{value}"))
+}
+
+fn access_violation_detail(
+    record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
+) -> String {
+    if record.NumberParameters < 2 {
+        return format!(
+            " (access violation details unavailable: {} exception parameter(s))",
+            record.NumberParameters
+        );
+    }
+
+    let p = record.ExceptionInformation;
+    let kind = match p[0] {
+        0 => "read",
+        1 => "write",
+        _ => "execute",
+    };
+    format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
 }
 
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
-    // SAFETY: the system passes valid exception pointers.
-    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+    if info.is_null() {
+        let text = format!("larp: {what}: null exception pointers\n");
+        eprint!("{text}");
+        if to_file {
+            append_to_log(&text);
+        }
+        return;
+    }
+    // SAFETY: the system passes a valid EXCEPTION_POINTERS structure.
+    let pointers = unsafe { &*info };
+    if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
+        let text = format!("larp: {what}: exception record or context is null\n");
+        eprint!("{text}");
+        if to_file {
+            append_to_log(&text);
+        }
+        return;
+    }
+    // SAFETY: both pointers were checked above and come from the system.
+    let (record, context) = unsafe { (&*pointers.ExceptionRecord, &*pointers.ContextRecord) };
     let code = record.ExceptionCode;
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
     let detail = if code == EXCEPTION_ACCESS_VIOLATION {
-        let kind = match p[0] {
-            0 => "read",
-            1 => "write",
-            _ => "execute",
-        };
-        format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
+        access_violation_detail(record)
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
-        // SAFETY: a live MSVC throw.
-        format!(" (C++ {} thrown)", unsafe { thrown(&p) })
-    } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
-        // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
+        // SAFETY: the exception record has the four parameters required for an MSVC throw.
+        match unsafe { thrown(&p) } {
+            Some(thrown) => format!(" (C++ {thrown} thrown)"),
+            None => " (C++ exception metadata unavailable)".into(),
+        }
+    } else if (code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION) && readable(at, 1) {
+        // SAFETY: `at`'s page is readable, checked above.
         format!(" (code {})", unsafe { instruction_bytes(at) })
     } else {
         String::new()
@@ -497,6 +652,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    // Said right under the address, where it is read first, and before the
+    // frames: a fault while unwinding must not lose it.
+    if to_file && let Some(lines) = known_end_lines(at) {
+        for l in lines {
+            line(l);
+        }
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -526,21 +688,60 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // read from the thread's static block (the texture-request job's lists
     // at +0x188 to +0x1C8): the words
     // there say how wide the write that spoiled it was.
-    if code as u32 == 0x8000_0003 {
-        if let Some(index) = crate::tls::title_tls_index() {
-            let array: usize;
-            // SAFETY: the thread's TLS array pointer, a plain load.
-            unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-            // SAFETY: the array has the title's slot; its block, if the
-            // thread has one, is larger than the words read.
-            let block = if array == 0 { 0 } else { unsafe { ((array + index as usize * 8) as *const usize).read() } };
-            if block != 0 {
-                // SAFETY: as above.
-                let words: Vec<String> =
-                    (0x180..0x1D0).step_by(8).map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() })).collect();
-                line(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}", words.join(" ")));
-                #[cfg(feature = "diagnostics")]
-                line(crate::tls_watch::at_assertion(block));
+    if code as u32 == 0x8000_0003
+        && let Some(index) = crate::tls::title_tls_index()
+    {
+        let array: usize;
+        // SAFETY: the thread's TLS array pointer, a plain load.
+        unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+        if let Some((block, words)) = read_tls_block_words(array, index) {
+            let formatted: Vec<String> = words.iter().map(|w| format!("{w:#x}")).collect();
+            line(format!(
+                "  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}",
+                formatted.join(" ")
+            ));
+            #[cfg(feature = "diagnostics")]
+            line(crate::tls_watch::at_assertion(block));
+        }
+    }
+    // An access violation nobody handled: the faulting instruction (which
+    // register it read through, without the reporter's disassembler) and
+    // the memory the registers point at. A field of ours that was written
+    // over (#3345: a vector's pointer and length) is told from a wild
+    // pointer by the words beside it, which also show how wide the write
+    // was. After the frames: a fault here loses none of them.
+    if to_file && code == EXCEPTION_ACCESS_VIOLATION {
+        if readable(at, 1) {
+            // SAFETY: the instruction's page is readable, checked above.
+            line(format!("  code {}", unsafe { instruction_bytes(at) }));
+        }
+        let registers = [
+            ("rax", context.Rax),
+            ("rbx", context.Rbx),
+            ("rcx", context.Rcx),
+            ("rdx", context.Rdx),
+            ("rsi", context.Rsi),
+            ("rdi", context.Rdi),
+            ("r8", context.R8),
+            ("r9", context.R9),
+            ("r10", context.R10),
+            ("r11", context.R11),
+            ("r12", context.R12),
+            ("r13", context.R13),
+            ("r14", context.R14),
+            ("r15", context.R15),
+        ];
+        let mut shown: Vec<usize> = Vec::new();
+        for (name, value) in registers {
+            let value = value as usize;
+            // (Registers that hold the same pointer, or one a few fields
+            // on, are shown once.)
+            if shown.iter().any(|s| value.abs_diff(*s) < WORDS_BEFORE * 8) {
+                continue;
+            }
+            if let Some(words) = words_near(value) {
+                shown.push(value);
+                line(format!("  {name} -> {words}"));
             }
         }
     }
@@ -550,6 +751,61 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push_str(&said);
         append_to_log(&text);
     }
+}
+
+/// Words listed below and in all around a register's value ([`words_near`]).
+const WORDS_BEFORE: usize = 4;
+const WORDS_NEAR: usize = 16;
+
+/// Whether `len` bytes at `address` are committed memory that reads do not
+/// fault on (no guard page, some access), by the address space's
+/// bookkeeping: nothing at `address` is read.
+fn readable(address: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    let mut at = address;
+    while at < end {
+        // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: reads the address space's bookkeeping, not `at` itself.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0
+            || info.State != MEM_COMMIT
+            || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0
+            || info.Protect & 0xff == 0
+        {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= at {
+            return false;
+        }
+        at = next;
+    }
+    true
+}
+
+/// The [`WORDS_NEAR`] 8-byte words around `address`, from [`WORDS_BEFORE`]
+/// words below it (the address taken down to a word), as hex after the
+/// address of the first: for a register of a crash report. None for a value
+/// that is no pointer to data (a small number, memory that is not there or
+/// not readable, an image's pages: code and constants say nothing here).
+fn words_near(address: usize) -> Option<String> {
+    let start = (address & !7).checked_sub(WORDS_BEFORE * 8)?;
+    if start < 0x1_0000 || !readable(start, WORDS_NEAR * 8) || module_of(address).is_some() {
+        return None;
+    }
+    let mut words = Vec::with_capacity(WORDS_NEAR);
+    for i in 0..WORDS_NEAR {
+        // SAFETY: the words are readable memory, checked above.
+        let word = unsafe { ((start + i * 8) as *const u64).read_volatile() };
+        words.push(format!("{word:x}"));
+    }
+    Some(format!("{start:#x}: {}", words.join(" ")))
 }
 
 /// Return addresses of the faulting thread's frames, from the faulting
@@ -749,12 +1005,26 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
     }
 }
 
+/// The first `len` UTF-16 units of `buf`, clamped to `buf`'s length.
+/// `GetModuleFileNameW`'s contract says `len` never exceeds the buffer, but a
+/// crash reporter must never panic: an unexpected `len` is clamped instead of
+/// indexing out of range.
+fn path_name(buf: &[u16], len: usize) -> &[u16] {
+    &buf[..len.min(buf.len())]
+}
+
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
 }
 
 fn module_of(address: usize) -> Option<String> {
+    module_and_offset(address).map(|(name, rva)| format!("{name}+{rva:#x}"))
+}
+
+/// The file name of the module `address` is in, and the address's offset
+/// in it.
+fn module_and_offset(address: usize) -> Option<(String, usize)> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -770,9 +1040,24 @@ fn module_of(address: usize) -> Option<String> {
     let mut path = [0u16; 260];
     // SAFETY: `module` is a loaded module; the buffer length is passed.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..len as usize]);
+    let path = String::from_utf16_lossy(path_name(&path, len as usize));
     let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    Some((name.to_owned(), address - module as usize))
+}
+
+/// For an end of the title whose cause is known (`hooks::known_end`), the
+/// report's lines that say it, for the user who reads the address and would
+/// otherwise look it up in the troubleshooting page.
+fn known_end_lines(at: usize) -> Option<[String; 2]> {
+    let (image, rva) = module_and_offset(at)?;
+    let end = crate::hooks::known_end(&image, rva)?;
+    Some([
+        format!("  known cause: {}", end.cause),
+        format!(
+            "  what helps: {} (docs/troubleshooting-and-crashes.md, +{rva:#x})",
+            end.what_helps
+        ),
+    ])
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -814,5 +1099,484 @@ fn memory_at(address: usize) -> String {
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C, align(8))]
+    struct ThrowStorage([u8; 128]);
+
+    fn put_u32(storage: &mut ThrowStorage, offset: usize, value: u32) {
+        // SAFETY: callers use offsets within the 128-byte test buffer.
+        unsafe {
+            storage
+                .0
+                .as_mut_ptr()
+                .add(offset)
+                .cast::<u32>()
+                .write_unaligned(value);
+        }
+    }
+
+    #[test]
+    fn words_near_lists_the_words_around_a_pointer_and_nothing_for_a_number() {
+        let words: Vec<u64> = (0..32).map(|i| 0xA000 + i).collect();
+        let at = words.as_ptr() as usize + 8 * 8;
+        // From four words below, sixteen words; an address inside a word
+        // is taken down to it.
+        let want: Vec<String> = words[4..20].iter().map(|w| format!("{w:x}")).collect();
+        let want = format!("{:#x}: {}", at - 32, want.join(" "));
+        assert_eq!(words_near(at).as_deref(), Some(want.as_str()));
+        assert_eq!(words_near(at + 3).as_deref(), Some(want.as_str()));
+        // A vector's pointer and length written over, as in #3345: the
+        // zero and the all-ones stand beside their neighbours.
+        let spoiled = [7u64, 0x40, 0, u64::MAX, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let listed = words_near(spoiled.as_ptr() as usize + 4 * 8).unwrap();
+        assert!(listed.contains(": 7 40 0 ffffffffffffffff 9 0 "), "{listed}");
+        // Not pointers to data: small numbers, an address with nothing
+        // mapped, the top of the address space, code.
+        for number in [0usize, 4, 0x5f, 0x17ed, usize::MAX - 3, usize::MAX] {
+            assert_eq!(words_near(number), None, "{number:#x}");
+        }
+        assert_eq!(words_near(words_near as fn(usize) -> Option<String> as usize), None);
+    }
+
+    #[test]
+    fn readable_is_false_for_memory_that_is_not_there() {
+        let word = 5u64;
+        assert!(readable(std::ptr::from_ref(&word) as usize, 8));
+        assert!(!readable(0, 1));
+        assert!(!readable(usize::MAX - 7, 16));
+        // SAFETY: reserves (does not commit) a page, released below.
+        let reserved = unsafe {
+            windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(),
+                0x1000,
+                windows_sys::Win32::System::Memory::MEM_RESERVE,
+                windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(reserved, 0);
+        assert!(!readable(reserved, 8));
+        assert_eq!(words_near(reserved + 0x100), None);
+        // SAFETY: the reservation made above.
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualFree(
+                reserved as *mut _,
+                0,
+                windows_sys::Win32::System::Memory::MEM_RELEASE,
+            )
+        };
+    }
+
+    #[test]
+    fn access_violation_without_two_parameters_has_no_memory_detail() {
+        let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD =
+            // SAFETY: EXCEPTION_RECORD is a C record; zero is a valid empty value.
+            unsafe { std::mem::zeroed() };
+        for count in [0, 1] {
+            record.NumberParameters = count;
+            assert_eq!(
+                access_violation_detail(&record),
+                format!(" (access violation details unavailable: {count} exception parameter(s))")
+            );
+        }
+    }
+
+    #[test]
+    fn thrown_rejects_null_throw_metadata() {
+        let parameters = [CPP_MAGIC, 0, 0, 0];
+        assert_eq!(unsafe { thrown(&parameters) }, None);
+    }
+
+    #[test]
+    fn thrown_rejects_empty_catchable_type_array() {
+        let mut storage = ThrowStorage([0; 128]);
+        let base = storage.0.as_mut_ptr() as usize;
+        put_u32(&mut storage, 12, 32); // ThrowInfo::pCatchableTypeArray RVA.
+        put_u32(&mut storage, 32, 0); // Empty catchable type array.
+        let parameters = [CPP_MAGIC, 0, base, base];
+
+        assert_eq!(unsafe { thrown(&parameters) }, None);
+    }
+
+    #[test]
+    fn thrown_handles_null_std_exception_object() {
+        let mut storage = ThrowStorage([0; 128]);
+        let base = storage.0.as_mut_ptr() as usize;
+        put_u32(&mut storage, 12, 32); // ThrowInfo::pCatchableTypeArray RVA.
+        put_u32(&mut storage, 32, 1); // One catchable type.
+        put_u32(&mut storage, 36, 48); // CatchableType RVA.
+        put_u32(&mut storage, 52, 64); // TypeDescriptor RVA.
+        let name = b".?AVexception@std@@\0";
+        // SAFETY: the name and its NUL terminator fit in the test buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                storage.0.as_mut_ptr().add(80),
+                name.len(),
+            );
+        }
+        let parameters = [CPP_MAGIC, 0, base, base];
+
+        assert_eq!(
+            unsafe { thrown(&parameters) },
+            Some(".?AVexception@std@@".into())
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod handler_tests {
+    use super::*;
+
+    #[test]
+    fn handler_ignores_null_exception_pointers() {
+        assert_eq!(
+            unsafe { handler(std::ptr::null_mut()) },
+            EXCEPTION_CONTINUE_SEARCH
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod handler_record_tests {
+    use super::*;
+
+    #[test]
+    fn handler_ignores_missing_record_or_context() {
+        let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD =
+            // SAFETY: EXCEPTION_RECORD is a C record; zero is a valid empty value.
+            unsafe { std::mem::zeroed() };
+        let mut context: CONTEXT =
+            // SAFETY: CONTEXT is a C record; zero is a valid empty value.
+            unsafe { std::mem::zeroed() };
+
+        let mut pointers = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: std::ptr::null_mut(),
+        };
+        assert_eq!(
+            unsafe { handler(&mut pointers) },
+            EXCEPTION_CONTINUE_SEARCH
+        );
+
+        pointers.ExceptionRecord = std::ptr::null_mut();
+        pointers.ContextRecord = &mut context;
+        assert_eq!(
+            unsafe { handler(&mut pointers) },
+            EXCEPTION_CONTINUE_SEARCH
+        );
+    }
+}
+
+#[cfg(test)]
+mod clwb_loop_tests {
+    use super::*;
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+
+    #[repr(align(32))]
+    struct AlignedCode([u8; 32]);
+
+    #[repr(align(16))]
+    struct AlignedContext(CONTEXT);
+
+    /// `base` and `limit` through one exception at the loop: the bytes
+    /// stepped over and `base` after.
+    fn run_loop(base: u64, limit: u64) -> (u64, u64) {
+        // clwb [rax]; add rax, 0x40; cmp rax, rdx; jbe -13
+        let mut code = AlignedCode([0xcc; 32]);
+        let loop_bytes = [
+            0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x76, 0xf3,
+        ];
+        code.0[..loop_bytes.len()].copy_from_slice(&loop_bytes);
+
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+
+        let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
+        ctx.0.Rip = code.0.as_ptr() as u64;
+        ctx.0.Rax = base;
+        ctx.0.Rdx = limit;
+
+        let mut ptrs = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut ctx.0,
+        };
+
+        assert!(unsafe { emulate_amd_only(&mut ptrs) });
+        (ctx.0.Rip - code.0.as_ptr() as u64, ctx.0.Rax)
+    }
+
+    /// A loop whose last `add` would carry past `u64::MAX` is not done in
+    /// one (the processor would go round again from a small `base`): its
+    /// `clwb` alone is stepped over and the processor runs the rest.
+    #[test]
+    fn clwb_loop_does_not_overflow_near_u64_max() {
+        assert_eq!(run_loop(0x1000, 0x1080), (13, 0x10c0));
+        assert_eq!(run_loop(0x10c0, 0x1080), (13, 0x1100));
+        assert_eq!(run_loop(0, u64::MAX - 63), (4, 0));
+        assert_eq!(run_loop(0, u64::MAX - 10), (4, 0));
+        assert_eq!(run_loop(u64::MAX - 16, 0x100), (4, u64::MAX - 16));
+    }
+
+    /// One exception at the last `code.len()` bytes of a page whose next
+    /// page is reserved and not committed: whether it was emulated, and the
+    /// bytes stepped over. A read past the page would fault here.
+    fn at_page_end(code: &[u8]) -> (bool, u64) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: two pages reserved, the first committed; released below.
+        let pages = unsafe { VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_NOACCESS) } as *mut u8;
+        assert!(!pages.is_null());
+        // SAFETY: the first page of the reservation.
+        assert!(!unsafe { VirtualAlloc(pages.cast(), 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        // SAFETY: inside the committed page.
+        let start = unsafe { pages.add(0x1000 - code.len()) };
+        // SAFETY: as above, `code.len()` bytes to the page's end.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), start, code.len()) };
+
+        // SAFETY: plain data, for which all zeros is a value.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+        // SAFETY: as above.
+        let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
+        ctx.0.Rip = start as u64;
+        ctx.0.Rax = 0x1000;
+        let mut ptrs = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut ctx.0,
+        };
+        // SAFETY: valid exception pointers, and `Rip` at readable bytes
+        // that run to the end of their page, which is what the handler is
+        // given by the system.
+        let done = unsafe { emulate_amd_only(&mut ptrs) };
+        let stepped = ctx.0.Rip - start as u64;
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(pages.cast(), 0, MEM_RELEASE) };
+        (done, stepped)
+    }
+
+    /// A whole `clwb` in the last four bytes of a page is emulated: the
+    /// bytes left in the page are what is read, not a fixed count.
+    #[test]
+    fn a_clwb_at_the_end_of_a_page_is_emulated() {
+        assert_eq!(at_page_end(&[0x66, 0x0f, 0xae, 0x30]), (true, 4)); // clwb [rax]
+        assert_eq!(at_page_end(&[0x66, 0x41, 0x0f, 0xae, 0x31]), (true, 5)); // clwb [r9]
+    }
+
+    /// An instruction the CPU refused in the last bytes of a page, with
+    /// the next page not there, is read no further than the page: no fault
+    /// of the handler's own, and nothing emulated.
+    #[test]
+    fn a_short_refused_instruction_at_the_end_of_a_page_is_not_read_past() {
+        for code in [&[0x06][..], &[0x66], &[0x0f], &[0xf2], &[0x0f, 0x01], &[0x66, 0x0f], &[0x66, 0x41, 0x0f, 0x78]] {
+            assert_eq!(at_page_end(code), (false, 0), "{code:02x?}");
+        }
+    }
+
+    #[test]
+    fn clwb_loop_ends_are_checked() {
+        assert_eq!(clwb_loop_end(0x1000, 0x1080), Some(0x10c0));
+        assert_eq!(clwb_loop_end(0x10c0, 0x1080), Some(0x1100));
+        assert_eq!(clwb_loop_end(0, u64::MAX - 10), None);
+        assert_eq!(clwb_loop_end(u64::MAX - 16, 0x100), None);
+        assert_eq!(clwb_loop_end(u64::MAX - 63, u64::MAX), None);
+        assert_eq!(clwb_loop_end(u64::MAX - 127, u64::MAX - 64), Some(u64::MAX - 63));
+    }
+
+    #[test]
+    fn clwb_lengths_stay_inside_the_bytes_read() {
+        assert_eq!(clwb_len(&[0x66, 0x41, 0x0f, 0xae, 0x31]), Some(5)); // clwb [r9]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x30]), Some(4)); // clwb [rax]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x70, 0x40]), Some(5)); // clwb [rax+0x40]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0xb0, 0, 1, 0, 0]), Some(8)); // [rax+disp32]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x34, 0x24]), Some(5)); // clwb [rsp]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x35, 0, 0, 0, 0]), Some(8)); // [rip+disp32]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x38]), None); // clflushopt, /7
+        assert_eq!(clwb_len(&[0x0f, 0xae, 0x30]), None); // xsaveopt, no 66
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0xf0]), None); // register form
+        // Cut off by the end of the page: no length past the bytes read.
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0xb0, 0, 1]), None);
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x34]), None);
+        assert_eq!(clwb_len(&[0x66, 0x41, 0x0f]), None);
+        assert_eq!(clwb_len(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod readable_metadata_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    /// Two-page virtual region whose first page is committed R/W and whose
+    /// second page stays uncommitted (`MEM_RESERVE`), letting tests place
+    /// pointers near or across an unreadable boundary safely.
+    struct HalfCommittedPages {
+        base: *mut u8,
+    }
+
+    impl HalfCommittedPages {
+        fn new() -> Self {
+            // SAFETY: reserves 2 pages and commits only the first.
+            unsafe {
+                let base = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+                assert!(!base.is_null(), "VirtualAlloc reserve failed");
+                let page0 = VirtualAlloc(base.cast(), 0x1000, MEM_COMMIT, PAGE_READWRITE);
+                assert!(!page0.is_null(), "VirtualAlloc commit failed");
+                Self { base }
+            }
+        }
+
+        fn page0(&self) -> usize {
+            self.base as usize
+        }
+
+        fn page1(&self) -> usize {
+            self.base as usize + 0x1000
+        }
+
+        fn put_u32(&self, offset: usize, value: u32) {
+            assert!(offset + 4 <= 0x1000);
+            // SAFETY: inside committed page 0.
+            unsafe { self.base.add(offset).cast::<u32>().write_unaligned(value) };
+        }
+
+        fn put_u64(&self, offset: usize, value: u64) {
+            assert!(offset + 8 <= 0x1000);
+            // SAFETY: inside committed page 0.
+            unsafe { self.base.add(offset).cast::<u64>().write_unaligned(value) };
+        }
+
+        fn put_bytes(&self, offset: usize, bytes: &[u8]) {
+            assert!(offset + bytes.len() <= 0x1000);
+            // SAFETY: inside committed page 0.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(offset), bytes.len()) };
+        }
+    }
+
+    impl Drop for HalfCommittedPages {
+        fn drop(&mut self) {
+            // SAFETY: releases the reserved+committed region owned by `self`.
+            unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn thrown_guards_unreadable_throw_info_object_and_message() {
+        let pages = HalfCommittedPages::new();
+        let base = pages.page0();
+        let unmapped = pages.page1();
+
+        // Unreadable ThrowInfo pointer must return None instead of faulting.
+        assert_eq!(unsafe { thrown(&[CPP_MAGIC, 0, unmapped, base]) }, None);
+
+        // Build valid ThrowInfo + CatchableType + TypeDescriptor (".?AVexception@std@@").
+        pages.put_u32(12, 32); // ThrowInfo::pCatchableTypeArray
+        pages.put_u32(32, 1);  // CatchableTypeArray::nCatchableTypes
+        pages.put_u32(36, 48); // array[0] -> CatchableType
+        pages.put_u32(52, 64); // CatchableType::pType
+        pages.put_bytes(80, b".?AVexception@std@@\0");
+
+        // Dangling exception object pointer (`p[1]` in uncommitted page 1).
+        assert_eq!(
+            unsafe { thrown(&[CPP_MAGIC, unmapped, base, base]) },
+            Some(".?AVexception@std@@".into())
+        );
+
+        // Valid exception object at +0x100 whose `_What` pointer points to uncommitted page 1.
+        let exc_obj = base + 0x100;
+        pages.put_u64(0x100 + size_of::<usize>(), unmapped as u64);
+        assert_eq!(
+            unsafe { thrown(&[CPP_MAGIC, exc_obj, base, base]) },
+            Some(".?AVexception@std@@".into())
+        );
+
+        // Short NUL-terminated message sitting at the very tail of page 0 succeeds cleanly.
+        let tail_offset = 0x1000 - 5;
+        pages.put_bytes(tail_offset, b"boom\0");
+        pages.put_u64(0x100 + size_of::<usize>(), (base + tail_offset) as u64);
+        assert_eq!(
+            unsafe { thrown(&[CPP_MAGIC, exc_obj, base, base]) },
+            Some(".?AVexception@std@@: boom".into())
+        );
+
+        // Unterminated message running into uncommitted page 1 returns type without faulting.
+        pages.put_bytes(tail_offset, b"boomm");
+        assert_eq!(
+            unsafe { thrown(&[CPP_MAGIC, exc_obj, base, base]) },
+            Some(".?AVexception@std@@".into())
+        );
+
+        // Primitive integer throw with unreadable `p[1]` degrades to bare type name.
+        pages.put_bytes(80, b".H\0");
+        assert_eq!(
+            unsafe { thrown(&[CPP_MAGIC, unmapped, base, base]) },
+            Some(".H".into())
+        );
+    }
+
+    #[test]
+    fn read_cstr_if_readable_handles_boundaries_and_truncates_at_max_len() {
+        let pages = HalfCommittedPages::new();
+        assert_eq!(read_cstr_if_readable(0, 64), None);
+        assert_eq!(read_cstr_if_readable(pages.page1(), 64), None);
+
+        pages.put_bytes(0x200, b"abcdefghij");
+        assert_eq!(read_cstr_if_readable(pages.page0() + 0x200, 4), Some("abcd...".into()));
+    }
+
+    #[test]
+    fn read_tls_block_words_guards_unmapped_slots_and_short_blocks() {
+        let pages = HalfCommittedPages::new();
+        let base = pages.page0();
+        let unmapped = pages.page1();
+
+        assert_eq!(read_tls_block_words(0, 0), None);
+        assert_eq!(read_tls_block_words(unmapped, 0), None);
+
+        // Slot points into an index whose slot address lies on uncommitted page 1.
+        assert_eq!(read_tls_block_words(base, (0x1000 / size_of::<usize>()) as u32), None);
+
+        // Valid slot containing a block whose `+0x180..+0x1D0` crosses into uncommitted page 1.
+        let short_block = base + 0x1000 - 0x190;
+        pages.put_u64(0, short_block as u64);
+        assert_eq!(read_tls_block_words(base, 0), None);
+
+        // Valid 0x1D0-byte block entirely in page 0.
+        let valid_block = base + 0x100;
+        pages.put_u64(0, valid_block as u64);
+        for i in 0..10u64 {
+            pages.put_u64(0x100 + 0x180 + i as usize * 8, 0x1111_0000 + i);
+        }
+        let expected = std::array::from_fn(|i| 0x1111_0000 + i as u64);
+        assert_eq!(read_tls_block_words(base, 0), Some((valid_block, expected)));
+    }
+}
+
+#[cfg(test)]
+mod path_name_tests {
+    use super::*;
+
+    #[test]
+    fn path_name_clamps_to_buffer() {
+        let buf = [7u16; 260];
+        // Valid length: the first `len` units, unchanged.
+        let got = path_name(&buf, 10);
+        assert_eq!(got.len(), 10);
+        assert!(got.iter().all(|&u| u == 7));
+        // An out-of-range `len` would panic on `&buf[..len]` without the
+        // clamp; now the whole buffer comes back.
+        assert_eq!(path_name(&buf, 300).len(), 260);
+        assert_eq!(path_name(&buf, 260).len(), 260);
+        assert_eq!(path_name(&buf, 0).len(), 0);
     }
 }
