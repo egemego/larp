@@ -60,10 +60,14 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The original translation retained once if a replacement's PSO is refused.
+    unreplaced: OnceLock<Option<Translated>>,
+    /// The original quad-mask translation, when that variant needs the same fallback.
+    unreplaced_quad: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -109,9 +113,11 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                unreplaced: OnceLock::new(),
+                unreplaced_quad: OnceLock::new(),
             })
         })
         .clone()
@@ -215,6 +221,16 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader: translated"
                     ),
+                    // One of the title's known ones (#81): counted, and said in one line for all.
+                    Err(e) if known::harmless(self.stage, &self.hash, e) => {
+                        tracing::debug!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader: does not translate, its pipelines' draws are dropped (known, harmless, see #81)"
+                        );
+                        known::met();
+                    }
                     Err(e) => tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
@@ -253,6 +269,52 @@ impl Shader {
                 done.ok()
             },
         )
+    }
+
+    /// The original translation without applying a shader replacement. Made once
+    /// per shader (and variant), shared by every pipeline that needs the fallback.
+    pub(crate) fn translate_unreplaced(&self, quad: bool) -> Option<&Translated> {
+        let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
+        timed(cell, || {
+            let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
+            let done = translate(&self.container, quad);
+            drop(zone);
+            match done {
+                Ok(t) => {
+                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    Some(t)
+                }
+                Err(error) => {
+                    tracing::warn!(stage = self.stage, hash = %self.hash, %error, "shader fallback translation: does not translate");
+                    None
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        stage: &'static str,
+        hash: &str,
+        translated: Translated,
+        unreplaced: Option<Translated>,
+    ) -> Arc<Self> {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(translated));
+        let fallback = OnceLock::new();
+        if let Some(unreplaced) = unreplaced {
+            let _ = fallback.set(Some(unreplaced));
+        }
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container: Arc::from([]),
+            translated: cell,
+            quad: OnceLock::new(),
+            unreplaced: fallback,
+            unreplaced_quad: OnceLock::new(),
+        })
     }
 
     /// A pixel program's quad mask variant, made on first use: its translation
@@ -352,11 +414,22 @@ fn depth_first(container: &[u8]) -> bool {
     })
 }
 
+fn quad_mask_source(first: &Shader, fallback: bool) -> Option<&Translated> {
+    if fallback {
+        first.translate_unreplaced(false)
+    } else {
+        first.translated()
+    }
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
-/// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+/// nothing of the title's and stores nothing. On a replacement fallback,
+/// `fallback` makes its input signature from the same original translation
+/// that the first stage will use.
+pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shader>> {
+    let source = quad_mask_source(first, fallback)?;
+    let host = match larp_shader::emit::quad_mask_ps(&source.host.dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -376,10 +449,16 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
-        hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
+        hash: format!(
+            "{}-quad-mask{}",
+            first.hash,
+            if fallback { "-fallback" } else { "" }
+        ),
+        container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
+        unreplaced: OnceLock::new(),
+        unreplaced_quad: OnceLock::new(),
     }))
 }
 
@@ -580,6 +659,17 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Non-blocking peek of a title pipeline's host pipeline: returns `Some` only
+/// if it is already made, without queuing, waiting, or advancing drop tracking.
+/// Used by read-only draw probes so a single draw call never invokes
+/// [`make::ready`] twice before `prepare`.
+pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::peek(&pipeline(this).host)
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
@@ -725,7 +815,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    graphics: Option<Box<host::GraphicsState>>,
+    graphics: Option<Arc<host::GraphicsState>>,
     mut record: created::Record,
     iid: *const Iid,
     out: *mut This,
@@ -914,9 +1004,10 @@ pub(crate) extern "system" fn create_stream(
             return E_INVALIDARG;
         };
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: `subobject_end` checked that the 24-byte shader
+            // subobject fits in `desc.stream`, with its `Bytecode` at +8.
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            shaders.extend(copy(stage, &code));
         }
         // SAFETY: the subobject's data bytes, `data_size`, were checked above.
         unsafe {
@@ -926,7 +1017,7 @@ pub(crate) extern "system" fn create_stream(
         }
         at = end;
     }
-    hand_out(shaders, Some(Box::new(graphics)), record, iid, out)
+    hand_out(shaders, Some(Arc::new(graphics)), record, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -948,9 +1039,15 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub(crate) use make::{SinceReport, since_report};
+#[cfg(test)]
+pub(crate) use make::testing as make_testing;
+mod catalog;
 mod created;
 pub(crate) mod host;
+mod known;
 mod make;
+mod manifest;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
@@ -973,6 +1070,7 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub use make::configure_preload_threads;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
@@ -992,10 +1090,22 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// When the title got its input, the hold above over
+/// (`make::input_given_at`); `None` before.
+pub fn input_given_at() -> Option<std::time::Instant> {
+    make::input_given_at()
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// The detour that calls [`wait_until_all_made`] is placed
+/// (`make::render_phases_hooked`).
+pub fn render_phases_hooked() {
+    make::render_phases_hooked();
 }
 
 /// Before the host device is made (`blobs::prepare_host`).
@@ -1082,7 +1192,28 @@ pub(crate) fn live_quads_report() {
 
 #[cfg(test)]
 mod stream_tests {
-    use super::{subobject_data_size, subobject_end};
+    use super::{PIPELINE_IIDS, StreamDesc, create_stream, release, subobject_data_size, subobject_end};
+
+    #[test]
+    fn create_stream_reads_unaligned_shader_bytecode_without_ub() {
+        // Place a 24-byte vertex shader subobject (kind = 1, empty Bytecode at +8)
+        // at unaligned offsets (+1 and +4) inside an aligned backing buffer.
+        #[repr(align(8))]
+        struct Backing([u8; 32]);
+
+        for offset in [1usize, 4usize] {
+            let mut backing = Backing([0u8; 32]);
+            let subobject = &mut backing.0[offset..offset + 24];
+            subobject[0..4].copy_from_slice(&1u32.to_le_bytes()); // vertex shader
+
+            let desc = StreamDesc { size: 24, stream: subobject.as_ptr() };
+            let mut out = std::ptr::null();
+            let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out);
+            assert_eq!(hr, 0, "offset {offset}: expected S_OK");
+            assert!(!out.is_null());
+            assert_eq!(release(out), 0);
+        }
+    }
 
     #[test]
     fn stream_subobject_bounds_allow_only_missing_final_padding() {

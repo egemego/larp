@@ -49,7 +49,6 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{Host, HostList};
-use crate::resource::HostTexture;
 
 pub mod buffers;
 pub(crate) mod readbacks;
@@ -71,6 +70,12 @@ pub(crate) fn writes(state: u32) -> bool {
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
 pub(crate) struct Back(Arc<buffers::Kept>, u64);
+
+/// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
+fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
+    let current = pointer(&items[index]);
+    !items[..index].iter().any(|item| pointer(item) == current)
+}
 
 // ----- Counts -----
 
@@ -210,6 +215,13 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
+/// A recorded copyback list and the host textures it reads, with the NONE
+/// sides of the barriers around each read (neither if no bracket is needed).
+pub(crate) struct Behind {
+    pub(crate) list: ID3D12CommandList,
+    pub(crate) sources: Vec<(usize, bool, bool)>,
+}
+
 /// The list behind submission `number` of `runs` that copies each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
@@ -224,8 +236,9 @@ pub(crate) fn behind(
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
-) -> Option<ID3D12CommandList> {
+) -> Option<Behind> {
     let last = runs.last()?;
+    let mut scope = Vec::new();
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
@@ -234,23 +247,24 @@ pub(crate) fn behind(
         return None;
     }
     let frame = crate::frame::current();
-    // Every host texture copied, once.
-    let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
-        if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
-            sources.push(copy);
-        }
-    }
+    // Every host texture copied, once; deduplicate in-place without a second Vec.
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
-    for copy in &sources {
+    for (i, (_, copy)) in kept.iter().enumerate() {
+        if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
+            continue;
+        }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
         }
+        // A source already in a readable layout is accessed without a bracket.
+        let before_none = there.iter().any(|b| b.sync[0] == crate::barriers::SYNC_NONE);
+        let after_none = back.iter().any(|b| b.sync[1] == crate::barriers::SYNC_NONE);
+        scope.push((Arc::as_ptr(copy) as usize, before_none, after_none));
         to.extend(there);
         from.extend(back);
     }
@@ -271,7 +285,7 @@ pub(crate) fn behind(
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
     }
-    Some(list)
+    Some(Behind { list, sources: scope })
 }
 
 /// The copies into textures' readback buffers of a submission that has
@@ -382,4 +396,22 @@ pub(crate) fn report(frames: f64) {
         ever[WATER_READS + 1],
         ever[WATER_READS],
     );
+}
+
+
+#[cfg(test)]
+mod source_dedup_tests {
+    use super::first_pointer;
+    use std::sync::Arc;
+
+    #[test]
+    fn first_pointer_skips_only_prior_occurrences_of_the_same_allocation() {
+        let shared = Arc::new(1u8);
+        let items = vec![(0, shared.clone()), (1, Arc::new(2)), (2, shared.clone())];
+        let pointer = |item: &(u8, Arc<u8>)| Arc::as_ptr(&item.1) as usize;
+
+        assert!(first_pointer(&items, 0, pointer));
+        assert!(first_pointer(&items, 1, pointer));
+        assert!(!first_pointer(&items, 2, pointer));
+    }
 }

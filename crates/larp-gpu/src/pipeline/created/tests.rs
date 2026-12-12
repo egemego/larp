@@ -92,7 +92,7 @@ fn register_compute(container: &[u8]) -> Arc<Shader> {
     let shader = Arc::clone(&pipeline(out).shaders[0]);
     assert_eq!(release(out), 0);
     assert!(
-        shader.container.as_slice() == container,
+        &*shader.container == container,
         "registered bytes differ from input"
     );
     shader
@@ -160,7 +160,7 @@ fn catalog_shares_registered_shader_payloads() {
             let owner = &live[saved];
             assert_eq!(&hash.to_hex()[..16], owner.hash);
             assert!(
-                original == owner.container.as_slice(),
+                original == &*owner.container,
                 "stored container {saved} differs from input"
             );
             saved += 1;
@@ -172,8 +172,8 @@ fn catalog_shares_registered_shader_payloads() {
         assert_eq!(listed.len(), CONTAINER_COUNT);
         for (recipe, owner) in listed.iter().zip(&live) {
             assert_eq!(
-                recipe.shaders.as_slice(),
-                &[("compute", owner.hash.clone())]
+                recipe.shaders(),
+                &[("compute", u64::from_str_radix(&owner.hash, 16).unwrap())]
             );
         }
         let payload = CONTAINER_COUNT * CONTAINER_SIZE;
@@ -233,16 +233,17 @@ fn catalog_shares_registered_shader_payloads() {
     for shader in [&first[0], &first[1], &second[1]] {
         assert_eq!(counts.get(&shader.hash), Some(&1));
     }
-    let (listed, _) = parse(&std::fs::read(recipes_path).unwrap());
+    let recipes_bytes = std::fs::read(recipes_path).unwrap();
+    let (listed, _) = parse(&recipes_bytes);
     for shaders in [&first, &second] {
         let stages: Vec<_> = shaders
             .iter()
-            .map(|shader| (shader.stage, shader.hash.clone()))
+            .map(|shader| (shader.stage, u64::from_str_radix(&shader.hash, 16).unwrap()))
             .collect();
         assert_eq!(
             listed
                 .iter()
-                .filter(|recipe| recipe.shaders == stages)
+                .filter(|recipe| recipe.shaders() == stages.as_slice())
                 .count(),
             1
         );

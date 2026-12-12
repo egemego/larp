@@ -14,30 +14,29 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ---
 
 ### 2. Is Ray Tracing on by default? What resolution does `series-s` vs `series-x` run at?
-- **Ray Tracing:** **Yes!** Hardware Ray Tracing (DXR `Tier 1.1+` via `bvh.rs` / `rt.rs`) is **enabled automatically** in both `series-s` and `series-x` whenever your GPU supports hardware ray tracing.
+- **Ray Tracing:** **Yes!** Hardware Ray Tracing (DXR `Tier 1.1+` via `bvh.rs` / `rt.rs`) is **enabled automatically** in both `series-s` and `series-x`; it needs DXR tier 1.1. On a tier 1.0 GPU the game runs with host ray tracing off (dark indirect lighting), and on a GPU with no DXR larp stops at start (exit code 78, see the troubleshooting guide).
 - **Resolution:**
   - **`series-s.cmd`** outputs a `1920x1080` picture (upscaled via DLSS or FSR from internal render scale, e.g. 720p at Quality or 540p at Performance).
   - **`series-x.cmd`** defaults to `3840x2160` (4K) output (upscaled via DLSS or FSR from internal render scale, e.g. 1440p at Quality or 1080p at Performance).
   - **Playing Series X below 4K (to reduce VRAM usage):** You can set output resolution to `2560x1440` (`1440p`), `1920x1080` (`1080p`), `1664x936` (`936p`), or `1280x720` (`720p`) via **`F10` → Picture → `Resolution`** (requires restart), `settings.ini` (`resolution = 1440p`), or `$env:LARP_RESOLUTION = '1440p'`. The retail UI pool (`+0x247AD4A`) is patched automatically so HUD/menus stay scaled properly while render-target/G-buffer VRAM drops substantially. Combine with **`--card-budget <MB>`** / **`--stream-budget <MB>`** or **`Texture Detail`** in `F10` if needed.
+  - **Custom output sizes:** `LARP_RESOLUTION` accepts only the seven listed output sizes (plus `4k`/`2160p`, `1440p`, `1080p`, `936p`, and `720p` aliases); arbitrary sizes such as `854x480` are ignored. For a smaller internal render, keep a supported output size and lower **`Upscaler Scale`** in `F10`.
   - When you press **`Alt + Enter`** for Borderless Fullscreen, the window stretches cleanly to fill your monitor.
 
 ---
 
 ### 3. How do I go Fullscreen?
-- Press **`Alt + Enter`** at any time in-game to toggle Borderless Fullscreen.
-- Or, in Enhanced `larp.exe`, add `$env:LARP_DISPLAY_MODE = 'borderless'` inside `Larp\bin\launch.ps1` to start in Borderless Fullscreen automatically every time.
+Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way every time, add `$env:LARP_DISPLAY_MODE = 'borderless'` to `Larp\bin\launch.ps1`.
 
 ---
 
 ### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
-Two possibilities:
-1. **Windows hides file extensions by default:** Look for files simply named **`configure`**, **`series-s`**, and **`series-x`** (with gear/command icons) in your `Larp\` folder.
-2. **You downloaded the GitHub *Source code* ZIP instead of the release FULL ZIP:** Always download the **`...-FULL.zip`** asset from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest) (not "Source code (zip)"). The FULL zip contains the complete `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, and `bin\shader-replace\`). Use the smaller **`...-UPDATE.zip`** only when updating an existing `Larp\` folder.
+- **Windows may be hiding the file extensions.** Look for `configure`, `series-s` and `series-x` in your `Larp\` folder.
+- **You may have the source code instead of the program.** Download the `...-FULL.zip` from [Releases](https://github.com/larpcity/larp/releases), not "Source code (zip)". The `...-UPDATE.zip` is only for updating an existing `Larp\` folder. See [which release to download](releases.md).
 
 ---
 
 ### 5. Do I still need NVIDIA Profile Inspector? Why did Profile Inspector not stop my crashes?
-- **With Enhanced `larp.exe`:** **No** — just run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024` on 8 GB GPUs) once from an **Administrator PowerShell**.
+- **With LarpCity's `larp.exe`:** **No** — just run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024` on 8 GB GPUs) once from an **Administrator PowerShell**.
 - **Why manual Profile Inspector failed for many people:** Early guides copied from older builds told users to add `victory.exe` in step 10 instead of **`larp.exe`**! Because the executable is named **`larp.exe`**, adding `victory.exe` leaves `larp.exe` at the default 512 MiB heap (our startup `[advisor]` warns you if `larp.exe` is still at 512 MiB).
 - **Manual NVIDIA Profile Inspector steps (if using stock `larp.exe`):**
   1. Open `nvidiaProfileInspector.exe`, click **Create new profile** (sun/star icon), name it `larp`.
@@ -52,9 +51,9 @@ Two possibilities:
 ### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU (e.g., RTX 3070 Laptop / 4060), or have random frame drops while driving?
 - **Crashes after 5–10 minutes:**
   1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`larp.exe`** (`& "C:\path\to\Larp\bin\larp.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
-  2. Open `Larp\options.ini` and set **`stream_budget = 2000`** (or `2200`) so streamed textures don't exceed 8 GB VRAM as you drive across the map.
+  2. Leave **`stream_budget`** unset in `Larp\options.ini` on 8 GB cards (and, if you use F10's new look (Menu style = new), Memory → Memory budgets → Streaming budget = default): on cards under 10 GiB the layer auto-picks a value (see the [setup guide](setup-and-quickstart.md)'s table for the numbers), and a manual value replaces the automatic one rather than only lowering it — so do not set a manual value on 8 GB. That automatic value is the sane default on 8 GB, but it is not yet measured there; if you see trouble with it unset, report it rather than assuming your config is wrong. (A manual lower value may still be needed on cards under 8 GiB.)
   3. Press **`F10`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
-  4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
+  4. On 16 GB RAM PCs, keep your Windows **Pagefile (Virtual Memory)** enabled on an SSD — **System managed size** is the default guidance. The page file is a commit-limit/stability fallback, not a performance optimization and not a substitute for physical RAM: a larger page file can prevent commit-allocation failures, but if the working set is actively paged to disk it can still cause severe stalls. Only use a fixed size (such as 16–32 GB) when a measured commit-limit problem justifies it.
 - **Stutters / frame drops in new areas:**
   - Update to **v1.1.11+** (or **v1.1.11-amd** on AMD), which includes `drawn-pipelines.txt` hot-PSO residency (eliminates first-use driving hitches from launch #2 onward on 16–32 GB PCs), the `v1.1.9` CPU/frame-time speedups (+12% FPS, -41% spikes), the `v1.1.8` RAM leak (`#795`/`#826`) and 5-second GPU settle hitch (`#464`) fixes, and decoupled XMA audio (`#515` + `LARP_AUDIO_LOCK=1`).
   - Optional tuning flags that **actually exist in `larp`**: `LARP_PIPELINE_WAIT_MS=8` (8 ms per-frame graphics pipeline wait budget), `LARP_KEPT_MIPS_MB=512` (8–12 GB VRAM relief), `LARP_KEEP_GRAPHICS_PIPELINES=1` (keep *all* ~100k warmed graphics PSOs — **64 GB+ RAM only**), and `LARP_WAIT_SPIN_US=50` (opt-in polling for all title-imported non-alertable single-object waits; no caller-RVA filter yet; set it in the process environment before launch; off by default, capped at 200 µs; start at 50 µs and benchmark the same route because longer spins can hurt frame time). Finite wait timeouts can be extended by the configured spin window plus one in-flight polling call. *(The older `LARP_WAIT_SPIN` name without `_US`, plus flags copied from other chats/forks such as `LARP_SUBMIT_SPLIT`, `LARP_PASSES_HOT`, `LARP_QUIET_WAITS`, `LARP_TEXTURE_ROOM_PERCENT`, or `LARP_KEEP_PIPELINES`, remain no-ops in `larp`.)*
@@ -64,23 +63,66 @@ Two possibilities:
 ---
 
 ### 7. How do I switch between Gamepad and Keyboard/Mouse?
-- **Automatic (default, `LARP_CONTROLS=auto`):** Both controller and keyboard/mouse work at the same time — just press a button on your controller or move the mouse. Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`) is on by default in `v1.1.10+` (set `LARP_MOUSE_CAMERA=stick` to restore emulated right-stick).
-- **Force Gamepad-only or KBM-only:** Pick **Input mode** (`Auto` / `Keyboard & Mouse` / `Gamepad`) under **`F10` → Controls → Controller** (takes effect on next start), or set `$env:LARP_CONTROLS = 'pad'` (or `'mnk'`) in `Larp\bin\launch.ps1`. You can also choose button prompt icons (`Auto`, `Xbox`, `PlayStation`, `Keys`) right beside it in `F10`.
+Both work at the same time by default: press a controller button or move the mouse.
+
+- **To use only one:** set **Input mode** under `F10` → Controls → Controller and restart the game, or set `$env:LARP_CONTROLS = 'pad'` (or `'mnk'`) in `Larp\bin\launch.ps1`. The button icons can be changed beside it in `F10`.
+- **Mouse camera:** the mouse moves the camera directly. Set `LARP_MOUSE_CAMERA=stick` to emulate the right stick instead.
 
 ---
 
 ### 8. Copying saves crashed Larp or started a new game from scratch!
-- **Started from scratch:** You must copy **both** `saves\` **and** `storage\` into `Larp\data\7952987A\` (so you have `Larp\data\7952987A\saves\` and `Larp\data\7952987A\storage\`), with no extra nested folder.
-- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! Delete `Larp\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
+- **Started from scratch:** The active profile directory is normally `Larp\data\7952987A\` when using the bundled `series-s.cmd` / `series-x.cmd` launchers, which set `LARP_DATA_DIR` to the package's `data` folder. For a custom launcher, check its `LARP_DATA_DIR`; `larp.exe config` prints the effective `data_dir` when run in the same environment. If `LARP_DATA_DIR` is unset, the Windows default is `%LOCALAPPDATA%\larp\data`. Follow the [save migration steps](setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp) to back up the destination and copy both folders without merging save slots.
+- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! If you accidentally copied the other port's `settings.ini`, close the game and move that file from the destination profile to a backup folder.
 
 ---
 
 ### 9. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
-- The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
-- The [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch is the **exact, unmodified** source archive.
-- Every single line added in our Enhanced Fork (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p larp` yourself.
+LarpCity started from the `src.zip` that CNF published in its Fluxer announcements (commit `1c2a608`, `GPL-3.0-or-later`). The [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch holds that source unmodified, and every change since is in the commit history of `main`.
+
+If you'd rather not run a prebuilt `.exe`, [build it from source](../README.md#building-from-source).
 
 ---
 
-### 9. Can I disable lens flares or the vignette effect?
-There is currently no confirmed setting that disables the title's vignette or lens-flare effects. The settings menu exposes an **Untested** option named **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, values `0`–`4`); its description says it divides the flare resolution by a power of two. This is a resolution control, not an on/off switch, and the project marks it untested, so it is not a verified fix for HDR or frame-generation artifacts. If you experiment with it, change only this value at a time and restore the original value if the image gets worse. For a useful bug report, include the Larp build, GPU/driver, HDR state, frame-generation mode, and a comparison with HDR or frame generation disabled.
+### 10. Can I disable lens flares or the vignette effect?
+Yes, on game build 1.0.2.1. The `F10` menu has a **Vignette** row (`vignette` in `settings.ini`) that leaves out the darkened corners and edges, and experimental **Lens flares** (`lens_flares`) and **Film grain** (`film_grain`) rows; the last two are not yet confirmed in game. Each is on by default (the title's own look), changes while playing, and is set in the menu or `settings.ini` only (no variable). **Motion blur** has its own rows (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`). There is no switch yet for depth of field or chromatic aberration. The **Untested** option **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, values `0`–`4`) is a resolution control, not an on/off switch. For a useful bug report, include the Larp build, GPU/driver, HDR state, frame-generation mode, and a comparison with the row at its default.
+
+---
+
+### 11. Why does one key trigger two actions (for example, Space both jumps and confirms)?
+On foot, `controls.ini` bindings are independent, not context-sensitive overrides: if the same physical key is assigned to several actions, every matching Xbox button is sent while that key is held. (In a vehicle some keys change role: the handbrake key sends **A**, and Shift and Ctrl lean.) In the reported configuration, `sprint = SPACE` and `confirm = SPACE` both send **A**, while `jump = SPACE` sends **X**, which is melee in this title, not jump; together, Space sends **A + X**. The **Classic PC** layout (the default) binds `sprint = SPACE` on purpose, because under the title's Default pad scheme **A** jumps: keep `sprint` on Space and give `confirm` and `jump` other keys, as Classic ships them (`confirm = ENTER`, `jump = B`). On the **Modern PC** layout, give actions that should stay separate different keys, for example `sprint = SHIFT`, `confirm = ENTER` and `jump = SPACE` (`jump` is Xbox X), as that layout ships. See [Controls & Input](controls-and-input.md) for the default layout and custom binding instructions.
+
+### 12. Where are the cache and data folders, and can I move them?
+- **Defaults:** a direct `larp.exe` run uses `%LOCALAPPDATA%\larp\cache` for derived data and `%LOCALAPPDATA%\larp\data` for saves and settings; on Linux both default under `$XDG_CACHE_HOME/larp`, else `~/.cache/larp`. The packaged Windows launchers set them to `Larp\cache` and `Larp\data`.
+- **Moving them:** set `LARP_CACHE_DIR` and `LARP_DATA_DIR` in the environment that starts `larp.exe`, or launch `larp.exe` directly. The compiled pipeline cache can be moved separately with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `data\<title id>\settings.ini`. `larp.exe config` prints the paths actually in use.
+- **What is safe:** `cache` is derived data and can be recreated; `data` holds saves and must be kept. Both must stay outside the larp source tree, which refuses game-derived output inside it.
+- **If disk space is low:** Check which cache subfolder is growing. On builds with the [decoded cache space guard](https://github.com/larpcity/larp/pull/5356), `cache\dstorage` stops adding decoded results when another write would bring free space below 10 GiB, based on its latest free-space check. It checks again after roughly 256 MiB of writes and stops adding results if it cannot read the drive's free space. This guard leaves existing files in place and applies only to `dstorage`. To reclaim space, exit Larp and remove the derived cache files you no longer need. The next run may rebuild them.
+- **Pipeline and shader cache growth:** The 10 GiB free-space guard above applies only to `cache\dstorage`; it is not a total cache-size cap. `cache\pipelines\blobs-windows-v1-*` directories are scoped by GPU and driver, so older driver directories can remain after an update. Close all `larp` processes, keep the directories for GPUs/drivers you still use, and remove only directories for adapters/drivers you no longer use. If you switch back later, the pipeline blobs will be rebuilt. `cache\shaders` holds derived translations and can retain entries from older translator generations; it can be removed while `larp` is closed, but affected shaders will be translated again. These caches rebuild on demand, so the first use after cleanup may take longer.
+- **F10 playtime.** The counter measures elapsed time after the title starts, including loading and time spent paused or minimized. With all instances of `larp` closed, copy `<data_dir>\<title id>\playtime.txt` to back up the total, or delete just that file to reset it to zero.
+
+---
+
+### 13. Can I change the title's recording-thread count?
+On builds with a supported recording-thread hook, `LARP_SUBRENDER_WORKERS` can request 6–8 recording threads. Leave it unset to use the highest supported count, or set it to `5` to keep the title's built-in count. Values outside the supported range are ignored; unsupported title builds stay at five threads.
+
+---
+
+### 14. Why do pipelines still take a long time to load at the menu on repeat launches with NVIDIA on Windows?
+
+Even when `larp` finds its pipeline blobs, NVIDIA's driver can have more work to do. Its separate disk cache holds compiled shaders and evicts older entries when it approaches its size limit. In **NVIDIA Control Panel → Manage 3D settings → Global Settings → Shader Cache Size**, try a larger limit that fits your free disk space, or **Unlimited** if you have room. Keep the caches intact and compare repeat launches with the same build and settings. [NVIDIA's Shader Cache Size reference](https://www.nvidia.com/content/Control-Panel-Help/vLatest/en-us/mergedProjects/nv3D/Manage_3D_Settings_%28reference%29.htm)
+
+On `v1.1.12`, one RTX 5070 Ti user (driver 621.47) kept extra pipelines resident, selected **Unlimited**, and also moved a legacy driver cache file. The next two menu waits took 1 min 45 s and 1 min 6 s as the cache grew. Those timings include cache warming. [Setup and timings from issue #2512](https://github.com/larpcity/larp/issues/2512)
+
+---
+
+### 15. Why does `larp.exe` connect to the internet (an Akamai address) with frame generation on?
+- That connection is the NVIDIA Streamline runtime's, not LarpCity's: larp has no HTTP client, update check, or telemetry of its own, and the title's own imports cannot reach out either (audited on [#4540](https://github.com/larpcity/larp/issues/4540) against the v1.3.0 source behind that report). With frame generation active, Streamline runs inside `larp.exe`, so its traffic shows the `larp.exe` process name and an Akamai CDN address; the reporter on #4540 confirmed it was Streamline, and their runs without frame generation made no connection.
+- To stop it: turn frame generation off in `F10 → Picture`, or block outbound traffic for `larp.exe` in Windows Firewall. Note the second can break frame generation itself — Streamline is a vendor runtime inside the process, and larp does not intercept its network stack to filter it selectively.
+
+---
+
+### 16. Why do textures stay low-detail/blurry for a while after loading?
+The title's streamer upgrades only a limited number of texture detail levels per frame; the title's own default is **5**. The setting is **F10 → Picture → Texture upgrades a frame** (`texture_upgrades_a_frame` in `settings.ini`).
+
+In one matched live test (v1.3.0, RTX 3090, 3440×1440, Series X, same street view and camera), the foliage and facades at the default stayed coarse until about **35–45 s** after gameplay began; with **40** the same view was sharp by about **20 s**. So a higher value can shorten the low-detail phase, but how much depends on the scene and how many textures are pending, and moving into a new area starts the newly seen assets coarse again.
+
+Cautions: higher values use more card memory and GPU time. The frame-rate cost was not cleanly measured here (run-to-run scene and order differences), so treat it as "small but real", not free. On a smaller card, try **10** and watch the VRAM row in F9 rather than raising it blind; if the pager is already near its budget, a higher value can push streaming into eviction. This is the title's per-frame cap, not `stream_budget`; if VRAM is full, lower `stream_budget` or **Texture Detail** instead. If detail is low only while pipelines are still compiling at launch, that is the one-time pipeline warm-up, not this setting. If it returns after leaving and re-entering an area, that is a retention issue, not the per-frame cap.

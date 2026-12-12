@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
+use std::io::{ErrorKind, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -105,7 +106,8 @@ pub fn load_title_dlls(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
+    let title_dir = canonical_title_dir(title_dir);
+    let dirs = (title_dir.as_path(), cache_dir);
     map_imports(main, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
@@ -121,7 +123,8 @@ pub fn load_title_dll(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
+    let title_dir = canonical_title_dir(title_dir);
+    let dirs = (title_dir.as_path(), cache_dir);
     map_dll(name, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
@@ -139,6 +142,65 @@ fn map_imports(
     Ok(())
 }
 
+/// The canonical title folder, resolved once per entry point so that
+/// [`map_dll`] can check each file against it without re-resolving.
+fn canonical_title_dir(title_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(title_dir).unwrap_or_else(|_| title_dir.to_path_buf())
+}
+
+/// The flat file name in the title folder that `name` refers to,
+/// lowercased, or `None` if `name` is a path rather than a file name.
+///
+/// Title DLLs sit beside the executable: PE import names are bare file
+/// names, and `LoadLibrary` names reach us already stripped to theirs.
+/// Anything with a separator, a drive prefix, a trailing dot or space,
+/// or a `.`/`..` component other than a leading `./` is not a title DLL,
+/// so a crafted import
+/// cannot escape the folder or defeat the `seen` guard in [`map_dll`]
+/// with spellings like `./a.dll` beside `a.dll`.
+fn normalize_title_dll_name(name: &str) -> Option<String> {
+    let mut name = name;
+    while let Some(rest) = name.strip_prefix("./").or_else(|| name.strip_prefix(".\\")) {
+        name = rest;
+    }
+    if name.is_empty() || name == "." || name == ".." || name.ends_with(['.', ' ']) {
+        return None;
+    }
+    if name.bytes().any(|b| matches!(b, b'/' | b'\\' | b':')) {
+        return None;
+    }
+    Some(name.to_ascii_lowercase())
+}
+
+/// The file that `name` (from [`normalize_title_dll_name`]) names in the
+/// canonical title folder `title_dir`, or `None` if there is none.
+///
+/// `title_dir` was canonicalized once by the entry points. A file that
+/// resolves outside it (a symlink) is not a title DLL: it is skipped like
+/// a missing one instead of failing the whole load, so a staged or shared
+/// DLL library cannot keep the title from starting. A file deleted since
+/// the `is_file` check is missing the same way.
+fn title_dll_file(title_dir: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let path = title_dir.join(name);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let canonical = match std::fs::canonicalize(&path) {
+        Ok(canonical) => canonical,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
+    };
+    if !canonical.starts_with(title_dir) {
+        tracing::warn!(
+            path = %path.display(),
+            title_dir = %title_dir.display(),
+            "title DLL resolves outside the title folder, skipped"
+        );
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+
 fn map_dll(
     name: &str,
     dirs: (&Path, &Path),
@@ -146,11 +208,15 @@ fn map_dll(
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
-    let name = name.to_ascii_lowercase();
-    let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+    let Some(name) = normalize_title_dll_name(name) else {
+        return Ok(());
+    };
+    if !seen.insert(name.clone()) || !wanted(&name) {
         return Ok(());
     }
+    let Some(path) = title_dll_file(dirs.0, &name)? else {
+        return Ok(());
+    };
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
@@ -183,13 +249,148 @@ impl ImportResolver for WithTitleDlls<'_> {
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    if std::fs::File::open(path).is_ok_and(|file| same_image(file, bytes)) {
         return Ok(());
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
-    Ok(())
+    publish(path, bytes)
+}
+
+/// `<file-name>.<pid>.tmp` next to `path`. Only two larp processes can race on
+/// one image (loads inside a process run one after another), so the pid is
+/// enough. The name is appended to the whole file name, so `image.dll` and
+/// `image.exe` never share a staging file.
+fn staging_path(path: &Path, pid: u32) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy());
+    path.with_file_name(format!("{}.{pid}.tmp", name.unwrap_or_default()))
+}
+
+/// Stages `bytes` in [`staging_path`] and renames it over `path`. The staging
+/// file is removed on any failure. If the rename fails but `path` already
+/// holds exactly `bytes` (another launch published the same image and has it
+/// mapped), that copy is accepted.
+fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = staging_path(path, std::process::id());
+    let written = std::fs::write(&tmp, bytes)
+        .with_context(|| format!("writing {}", tmp.display()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))
+        });
+    let Err(error) = written else {
+        return Ok(());
+    };
+    let _ = std::fs::remove_file(&tmp);
+    if std::fs::File::open(path).is_ok_and(|file| same_image(file, bytes)) {
+        return Ok(());
+    }
+    Err(error)
+}
+
+/// Compare the cached image without allocating another executable-sized buffer.
+fn same_image(mut file: impl Read, bytes: &[u8]) -> bool {
+    const CHUNK: usize = 64 * 1024;
+    let mut buffer = vec![0; bytes.len().min(CHUNK)];
+    for chunk in bytes.chunks(CHUNK) {
+        let read = &mut buffer[..chunk.len()];
+        if file.read_exact(read).is_err() || read != chunk {
+            return false;
+        }
+    }
+    matches!(file.read_exact(&mut [0]), Err(e) if e.kind() == ErrorKind::UnexpectedEof)
+}
+
+#[cfg(test)]
+mod image_cache_tests {
+    use std::io::{self, ErrorKind, Read};
+
+    use super::same_image;
+
+    struct ShortReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+        fail_at: Option<usize>,
+    }
+
+    impl<'a> ShortReader<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self { data, pos: 0, step: 0, fail_at: None }
+        }
+
+        fn failing_at(data: &'a [u8], fail_at: usize) -> Self {
+            Self { data, pos: 0, step: 0, fail_at: Some(fail_at) }
+        }
+    }
+
+    impl Read for ShortReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.fail_at.is_some_and(|at| self.pos >= at) {
+                return Err(io::Error::new(ErrorKind::BrokenPipe, "simulated read error"));
+            }
+            let remaining = &self.data[self.pos..];
+            if remaining.is_empty() || buf.is_empty() {
+                return Ok(0);
+            }
+            let limit = (self.step % 7) + 1;
+            self.step += 1;
+            let count = remaining.len().min(buf.len()).min(limit);
+            let count = match self.fail_at {
+                Some(at) => count.min(at.saturating_sub(self.pos).max(1)),
+                None => count,
+            };
+            buf[..count].copy_from_slice(&remaining[..count]);
+            self.pos += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn cached_images_must_match_including_their_last_byte_and_length() {
+        let expected = vec![0x5a; 131_073];
+        assert!(same_image(&expected[..], &expected));
+        assert!(same_image(&[][..], &[]));
+        assert!(!same_image(&expected[..131_072], &expected));
+        assert!(!same_image(&expected[..], &expected[..131_072]));
+        let mut other = expected.clone();
+        for index in [0, 65_536, expected.len() - 1] {
+            other[index] ^= 1;
+            assert!(!same_image(&other[..], &expected));
+            other[index] ^= 1;
+        }
+    }
+
+    #[test]
+    fn short_reads_and_one_byte_suffixes_preserve_comparison_semantics() {
+        let expected: Vec<u8> = (0u32..131_073).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        assert!(same_image(ShortReader::new(&expected), &expected));
+        assert!(same_image(ShortReader::new(&[]), &[]));
+
+        // One-byte suffix on either side: empty, exact chunk boundary, and multi-chunk.
+        for (file_len, expected_len) in [
+            (0, 1),
+            (1, 0),
+            (65_535, 65_536),
+            (65_536, 65_535),
+            (131_072, 131_073),
+            (131_073, 131_072),
+        ] {
+            assert!(!same_image(ShortReader::new(&expected[..file_len]), &expected[..expected_len]));
+        }
+
+        let mut other = expected.clone();
+        for index in [0, 65_536, expected.len() - 1] {
+            other[index] ^= 1;
+            assert!(!same_image(ShortReader::new(&other), &expected));
+            other[index] ^= 1;
+        }
+    }
+
+    #[test]
+    fn read_errors_mid_stream_and_at_eof_probe_report_mismatch() {
+        let expected = vec![0x5a; 131_073];
+        for fail_at in [0, 100, 65_536, 65_540, expected.len()] {
+            assert!(!same_image(ShortReader::failing_at(&expected, fail_at), &expected));
+        }
+    }
 }
 
 impl LoadedImage {
@@ -319,6 +520,14 @@ impl LoadedImage {
                 rva >= section.rva && section_end.is_some_and(|section_end| end <= section_end)
             })
             .map(|section| section.characteristics & SCN_MEM_EXECUTE != 0)
+    }
+
+    /// Whether the `len` bytes at the address `at` lie in one of the image's
+    /// code sections.
+    pub(crate) fn holds_code(&self, at: usize, len: u32) -> bool {
+        at.checked_sub(self.base())
+            .and_then(|rva| u32::try_from(rva).ok())
+            .is_some_and(|rva| self.in_code(rva, len) == Some(true))
     }
 
     fn pointer_slot(&self, rva: u32) -> Result<*mut usize, SlotError> {
@@ -546,4 +755,274 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
     let mut ignored = 0;
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        canonical_title_dir, normalize_title_dll_name, publish, staging_path, title_dll_file,
+        write_if_changed,
+    };
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "larp-loader-write-if-changed-{tag}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn pattern(seed: u8, len: usize) -> Vec<u8> {
+        (0..len).map(|i| seed.wrapping_add(i as u8)).collect()
+    }
+
+    fn tmp_siblings(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn write_if_changed_preserves_bytes() {
+        let dir = tmp_dir("preserves");
+        let path = dir.join("image.dll");
+        let bytes = pattern(7, 4096);
+        write_if_changed(&path, &bytes).unwrap();
+        write_if_changed(&path, &bytes).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let left = tmp_siblings(&dir);
+        assert!(left.is_empty(), "temp files left behind: {left:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn staging_path_appends_pid_to_whole_file_name() {
+        let dll = staging_path(std::path::Path::new("image.dll"), 42);
+        let exe = staging_path(std::path::Path::new("image.exe"), 42);
+        assert_eq!(dll, PathBuf::from("image.dll.42.tmp"));
+        assert_ne!(dll, exe);
+    }
+
+    /// Main stages through `path.with_extension("tmp")`, so every writer of
+    /// `image.dll` (and of `image.exe`) uses `image.tmp`: a second writer
+    /// overwrites the first one's staging file and renames it away. The
+    /// staging name must leave another writer's file alone.
+    #[test]
+    fn write_if_changed_does_not_touch_other_images_staging_file() {
+        let dir = tmp_dir("neighbour");
+        let neighbour = dir.join("image.tmp");
+        std::fs::write(&neighbour, b"other writer, mid-write").unwrap();
+        let path = dir.join("image.dll");
+        let bytes = pattern(3, 4096);
+        write_if_changed(&path, &bytes).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(&neighbour).unwrap(),
+            b"other writer, mid-write",
+            "another writer's staging file was clobbered or renamed away"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn publish_failure_removes_staging_file() {
+        let dir = tmp_dir("fail-cleanup");
+        let path = dir.join("image.dll");
+        // A directory at the destination makes the rename fail.
+        std::fs::create_dir(&path).unwrap();
+        publish(&path, &pattern(1, 4096)).unwrap_err();
+        let left = tmp_siblings(&dir);
+        assert!(left.is_empty(), "staging file left behind: {left:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn publish_accepts_in_use_destination_with_same_bytes() {
+        let dir = tmp_dir("in-use-same");
+        let path = dir.join("image.dll");
+        let bytes = pattern(5, 4096);
+        std::fs::write(&path, &bytes).unwrap();
+        // Like a mapped DLL: open without FILE_SHARE_DELETE, so replacing it fails.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(&path)
+            .unwrap();
+        publish(&path, &bytes).unwrap();
+        let left = tmp_siblings(&dir);
+        assert!(left.is_empty(), "staging file left behind: {left:?}");
+        drop(held);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn publish_rejects_in_use_destination_with_different_bytes() {
+        let dir = tmp_dir("in-use-diff");
+        let path = dir.join("image.dll");
+        let old = pattern(5, 4096);
+        std::fs::write(&path, &old).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        publish(&path, &pattern(9, 4096)).unwrap_err();
+        let left = tmp_siblings(&dir);
+        assert!(left.is_empty(), "staging file left behind: {left:?}");
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn accepts_flat_dll_names() {
+        assert_eq!(normalize_title_dll_name("a.dll").as_deref(), Some("a.dll"));
+        assert_eq!(normalize_title_dll_name("A.DLL").as_deref(), Some("a.dll"));
+        // Spellings of the same file normalize to one key for `seen`.
+        assert_eq!(
+            normalize_title_dll_name("./a.dll").as_deref(),
+            Some("a.dll")
+        );
+        assert_eq!(
+            normalize_title_dll_name(".\\a.dll").as_deref(),
+            Some("a.dll")
+        );
+        assert_eq!(
+            normalize_title_dll_name("GameInput.dll").as_deref(),
+            Some("gameinput.dll")
+        );
+        // Alternating and repeated leading separators collapse the same way.
+        assert_eq!(
+            normalize_title_dll_name(".\\./a.dll").as_deref(),
+            Some("a.dll")
+        );
+        assert_eq!(
+            normalize_title_dll_name("././a.dll").as_deref(),
+            Some("a.dll")
+        );
+        // An empty stem is an ordinary flat name; no such file ships, so it
+        // simply misses below like any other absent DLL.
+        assert_eq!(normalize_title_dll_name(".dll").as_deref(), Some(".dll"));
+    }
+
+    #[test]
+    fn rejects_escaping_or_pathed_names() {
+        for name in [
+            "../../evil.dll",
+            "..\\..\\evil.dll",
+            "../evil.dll",
+            "..\\evil.dll",
+            "/abs/evil.dll",
+            "\\abs\\evil.dll",
+            "C:\\evil.dll",
+            "C:evil.dll",
+            "//server/share/evil.dll",
+            "\\\\server\\share\\evil.dll",
+            "sub/dir.dll",
+            "sub\\dir.dll",
+            "a/b.dll",
+            // NTFS alternate data streams name a stream, not a file.
+            "a.dll:hidden",
+            // Windows strips trailing dots and spaces when opening a file.
+            "a.dll.",
+            "a.dll ",
+            ".",
+            "..",
+            "./",
+            "",
+        ] {
+            assert_eq!(normalize_title_dll_name(name), None, "{name:?}");
+        }
+    }
+
+    /// A fresh directory under the system temp folder, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("larp-title-dll-{label}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A file symlink at `link` to `target`, or `None` where this account
+    /// may not make one (Windows without Developer Mode or elevation).
+    fn file_symlink(target: &Path, link: &Path) -> Option<()> {
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        match made {
+            Ok(()) => Some(()),
+            // ERROR_PRIVILEGE_NOT_HELD
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(1314) =>
+            {
+                None
+            }
+            Err(e) => panic!("creating symlink {}: {e}", link.display()),
+        }
+    }
+
+    #[test]
+    fn title_dll_symlink_resolving_outside_the_folder_is_skipped() {
+        let base = TempDir::new("escape");
+        let title = base.0.join("title");
+        let outside = base.0.join("outside");
+        std::fs::create_dir_all(&title).expect("create title dir");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+        std::fs::write(title.join("own.dll"), b"MZ").expect("write own.dll");
+        std::fs::write(outside.join("evil.dll"), b"MZ").expect("write evil.dll");
+        // What the entry points hand to `map_dll`.
+        let title = canonical_title_dir(&title);
+
+        // A plain file in the folder is a title DLL.
+        let own = title_dll_file(&title, "own.dll").expect("own.dll");
+        assert_eq!(own, Some(title.join("own.dll")));
+        // A missing one is skipped without an error.
+        assert_eq!(title_dll_file(&title, "absent.dll").expect("absent.dll"), None);
+
+        if file_symlink(&outside.join("evil.dll"), &title.join("evil.dll")).is_none() {
+            // A green run that skipped the escape case proves nothing. Let
+            // local accounts without the privilege skip, but make CI fail
+            // rather than report a pass it did not exercise.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI could not create a symlink, so the escape case did not run"
+            );
+            eprintln!("skipping the symlink cases: this account cannot create symlinks");
+            return;
+        }
+        // A link in the folder whose target is outside it is skipped.
+        assert_eq!(title_dll_file(&title, "evil.dll").expect("evil.dll"), None);
+
+        // A link that stays inside the folder is still a title DLL.
+        file_symlink(&title.join("own.dll"), &title.join("alias.dll")).expect("inner link");
+        let alias = title_dll_file(&title, "alias.dll").expect("alias.dll");
+        assert_eq!(alias, Some(title.join("alias.dll")));
+    }
 }

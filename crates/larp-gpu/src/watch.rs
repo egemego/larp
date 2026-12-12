@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -378,6 +378,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     // SAFETY: the answer buffer holds `count` entries.
     let failed = crate::vmcalls::timed(
         || unsafe {
+            crate::record_stats::watch();
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
                 (first * PAGE) as *const _,
@@ -414,53 +415,60 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     true
 }
 
-/// What [`writes`] would say of `[start, end)` from the journal alone, if
-/// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
-/// pages written since tracking began and the asking that last found each
-/// written, with the number of the asking that stands (as [`writes`] gives
-/// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+#[inline]
+fn asked_any_in(j: &Journal, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
+    ahead_covers(&j.ahead, first, last)
+        .then(|| j.written.range(first..last).any(|(&p, &w)| pred(p, w)))
+}
+
+#[inline]
+fn writes_ahead_into(j: &Journal, first: usize, last: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    if ahead_covers(&j.ahead, first, last) {
+        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        Some(j.ahead_asked)
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation check of whether any page written in `[start, end)` matches
+/// `pred` when the submission's ahead asking covers the range. Returns `None`
+/// if the kernel would have to be asked.
+pub(crate) fn asked_any(
+    start: usize,
+    end: usize,
+    pred: impl FnMut(usize, u64) -> bool,
+) -> Option<bool> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
-    ahead_covers(&j.ahead, first, last)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    asked_any_in(&j, first, last, pred)
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
-/// written since tracking began: `(page number, asking)` in page order, and
-/// this asking's number, which is higher than any in the list but those the
-/// kernel just reported. `None` if the memory is neither write-watched nor
-/// view memory, which is guarded.
-pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+/// written since tracking began: fills `out` (cleared first) with
+/// `(page number, asking)` in page order and returns this asking's number,
+/// which is higher than any in the list but those the kernel just reported.
+/// `None` if the memory is neither write-watched nor view memory, which is
+/// guarded.
+pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    out.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Fast read-only path: when asked ahead for the submission, parallel
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
-        if ahead_covers(&j.ahead, first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+        if let Some(asked) = writes_ahead_into(&j, first, last, out) {
+            return Some(asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
-    if ahead_covers(&j.ahead, first, last) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+    if let Some(asked) = writes_ahead_into(j, first, last, out) {
+        return Some(asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -475,6 +483,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     // SAFETY: the answer buffer holds `count` entries.
     let failed = view || crate::vmcalls::timed(
         || unsafe {
+            crate::record_stats::watch();
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
                 (first * PAGE) as *const _,
@@ -523,13 +532,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         written.insert(page, now);
     }
-    Some((
-        now,
-        written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    out.extend(written.range(first..last).map(|(&p, &w)| (p, w)));
+    Some(now)
 }
 
 /// Guarded blocks of view memory.
@@ -563,32 +567,134 @@ struct Guards {
     hot: BTreeMap<usize, std::time::Instant>,
 }
 
+/// Smoothed time between the title's presents in microseconds (`note_frame_us`), for
+/// `LARP_GUARD_HOT=adaptive`.
+static RECENT_FRAME_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(16_667);
+
+/// Takes the time in microseconds between two of the title's presents, for
+/// `LARP_GUARD_HOT=adaptive`.
+pub(crate) fn note_frame_us(us: u64) {
+    let sample = us.clamp(1_000, 250_000);
+    let _ = RECENT_FRAME_US.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |old| Some((old * 3 + sample) / 4),
+    );
+}
+
+/// `LARP_GUARD_HOT=adaptive`: the rest is this many times the time between
+/// the title's presents, from [`ADAPTIVE_MIN_MS`] to [`ADAPTIVE_MAX_MS`].
+const ADAPTIVE_FRAMES: f64 = 1.75;
+const ADAPTIVE_MIN_MS: f64 = 20.0;
+const ADAPTIVE_MAX_MS: f64 = 200.0;
+
+/// The adaptive rest in milliseconds for `frame_ms` between presents.
+fn adaptive_hot_ms(frame_ms: f64) -> f64 {
+    (frame_ms * ADAPTIVE_FRAMES).clamp(ADAPTIVE_MIN_MS, ADAPTIVE_MAX_MS)
+}
+
+#[derive(Debug, PartialEq)]
+enum HotPolicy {
+    Off,
+    /// Never zero and at most 10 s ([`given_hot`] makes it).
+    Fixed(std::time::Duration),
+    Adaptive,
+}
+
+/// The rest under Wine when `LARP_GUARD_HOT` is unset: 20 ms.
+const WINE_HOT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The policy `LARP_GUARD_HOT=<text>` asks for: `0` (or a time that rounds
+/// to no nanoseconds) is off, a positive number of milliseconds is that
+/// fixed time, capped at 10 s, and `adaptive` follows the time between the
+/// title's presents. `None` for any other text, negative, infinite and
+/// not-a-number values included, so that it keeps the default.
+fn given_hot(text: &str) -> Option<HotPolicy> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("adaptive") {
+        return Some(HotPolicy::Adaptive);
+    }
+    let ms = text
+        .parse::<f64>()
+        .ok()
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)?;
+    let keep = std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0);
+    Some(if keep.is_zero() {
+        HotPolicy::Off
+    } else {
+        HotPolicy::Fixed(keep)
+    })
+}
+
+/// The policy for `LARP_GUARD_HOT`'s value `text`: [`given_hot`]'s, else
+/// [`WINE_HOT`] under Wine and off elsewhere.
+fn hot_policy_for(text: Option<&str>, wine: bool) -> HotPolicy {
+    match text.and_then(given_hot) {
+        Some(policy) => policy,
+        None if wine => HotPolicy::Fixed(WINE_HOT),
+        None => HotPolicy::Off,
+    }
+}
+
+fn hot_policy() -> &'static HotPolicy {
+    static POLICY: OnceLock<HotPolicy> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        let text = std::env::var("LARP_GUARD_HOT").ok();
+        let policy = hot_policy_for(text.as_deref(), crate::host::on_wine());
+        if let Some(text) = text
+            .as_deref()
+            .filter(|t| !t.trim().is_empty() && given_hot(t).is_none())
+        {
+            tracing::warn!(
+                "LARP_GUARD_HOT: {text:?} is not 0, a positive number of milliseconds or adaptive, \
+                 its default is kept"
+            );
+        }
+        match &policy {
+            HotPolicy::Off => tracing::info!(ms = 0.0, "guards: hot blocks rest unguarded"),
+            HotPolicy::Fixed(keep) => {
+                tracing::info!(
+                    ms = keep.as_secs_f64() * 1000.0,
+                    "guards: hot blocks rest unguarded"
+                )
+            }
+            HotPolicy::Adaptive => tracing::info!(
+                frames = ADAPTIVE_FRAMES,
+                min_ms = ADAPTIVE_MIN_MS,
+                max_ms = ADAPTIVE_MAX_MS,
+                "guards: hot blocks rest unguarded, frames times the time between presents (adaptive)"
+            ),
+        }
+        policy
+    })
+}
+
 /// How long a block the title writes again soon after it was guarded is
 /// left open (`LARP_GUARD_HOT=<ms>`; 20 under Wine unless set, off
-/// elsewhere; `0`: off). Ported from the Darner fork (`DARNER_GUARD_HOT`,
-/// commit de5c6f678): a write fault that opens a block within that time of
-/// its guarding makes it rest that long unguarded. Meanwhile every
-/// guarding of a range holding it reports it written (it is not clean), so
-/// its copy takes it at every refresh: no write is missed, with no fault and
-/// no change of protection. Under Wine both cost far more than on Windows
-/// (a fault is a signal, and each protection change waits for Wine's one
-/// lock over the address space); the prologue's streaming makes thousands a
-/// second. Measured there (RTX 5070 Ti, Proton): frames over 70 ms 331 ->
-/// 286 with 20 ms, the frame rate after it unchanged; 50 ms cut as many
-/// but cost 1.4 fps.
+/// elsewhere; `0`: off; `adaptive`: 1.75 times the time between the
+/// title's presents, from 20 to 200 ms). Ported from the Darner fork
+/// (`DARNER_GUARD_HOT`, commit de5c6f678): a write fault that opens a block
+/// within that time of its guarding makes it rest that long unguarded.
+/// Meanwhile every guarding of a range holding it reports it written (it is
+/// not clean), so its copy takes it at every refresh: no write is missed,
+/// with no fault and no change of protection. Under Wine both cost far more
+/// than on Windows (a fault is a signal, and each protection change waits
+/// for Wine's one lock over the address space); the prologue's streaming
+/// makes thousands a second. Measured there (RTX 5070 Ti, Proton): frames
+/// over 70 ms 331 -> 286 with 20 ms, the frame rate after it unchanged;
+/// 50 ms cut as many but cost 1.4 fps.
 fn hot() -> Option<std::time::Duration> {
-    static HOT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
-    *HOT.get_or_init(|| {
-        let given = std::env::var("LARP_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
-        let ms = match given {
-            Some(ms) => ms,
-            None if crate::host::on_wine() => 20.0,
-            None => 0.0,
-        };
-        let keep = (ms > 0.0 && ms.is_finite()).then(|| std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0));
-        tracing::info!(ms = keep.map_or(0.0, |d| d.as_secs_f64() * 1000.0), "guards: hot blocks rest unguarded");
-        keep
-    })
+    match hot_policy() {
+        HotPolicy::Off => None,
+        HotPolicy::Fixed(d) => Some(*d),
+        HotPolicy::Adaptive => {
+            let frame_ms =
+                RECENT_FRAME_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+            Some(std::time::Duration::from_secs_f64(
+                adaptive_hot_ms(frame_ms) / 1000.0,
+            ))
+        }
+    }
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -946,10 +1052,124 @@ fn is_view(start: usize, end: usize) -> bool {
     }
 }
 
+/// What a piece of a run to guard is, as the system tells it. In order: of
+/// two that share a block, the later one here names the block.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Piece {
+    /// Nothing committed there. [`protect_run`] notes it absent.
+    Hole,
+    /// A mapped view: ours to guard.
+    View,
+    /// Committed and no view: other memory's (a thread's stack, a heap).
+    Other,
+}
+
+/// What a region with this state and type is to the guards.
+fn piece_of(state: u32, kind: u32) -> Piece {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED};
+    if state != MEM_COMMIT {
+        Piece::Hole
+    } else if kind == MEM_MAPPED {
+        Piece::View
+    } else {
+        Piece::Other
+    }
+}
+
+/// Blocks `[from, to)` in runs of one kind, in order, from the system's
+/// `regions` there (first byte, end, kind). Regions end on 4 KiB pages and
+/// blocks are 64 KiB: a block two regions share is the kind that is later
+/// in [`Piece`], so a block with any page of other memory in it is not
+/// touched. Blocks no region names are holes.
+fn block_runs(from: usize, to: usize, regions: &[(usize, usize, Piece)]) -> Vec<(usize, usize, Piece)> {
+    let mut kinds = vec![Piece::Hole; to.saturating_sub(from)];
+    for &(start, end, kind) in regions {
+        let (a, b) = ((start / BLOCK).max(from), end.div_ceil(BLOCK).min(to));
+        for block in a..b {
+            kinds[block - from] = kinds[block - from].max(kind);
+        }
+    }
+    let mut out: Vec<(usize, usize, Piece)> = Vec::new();
+    for (i, &kind) in kinds.iter().enumerate() {
+        match out.last_mut() {
+            Some(last) if last.2 == kind => last.1 = from + i + 1,
+            _ => out.push((from + i, from + i + 1, kind)),
+        }
+    }
+    out
+}
+
+/// Blocks `[from, to)` in runs of one kind ([`block_runs`]): one question
+/// to the system for each of its regions there. Where it gives no answer
+/// the rest counts as other memory: left alone.
+fn pieces(from: usize, to: usize) -> Vec<(usize, usize, Piece)> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut regions: Vec<(usize, usize, Piece)> = Vec::new();
+    let (mut at, end) = (from * BLOCK, to * BLOCK);
+    while at < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = crate::vmcalls::timed(
+            || unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) },
+            |_| crate::vmcalls::Vm::Query,
+        );
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+        if n == 0 || next <= at {
+            regions.push((at, end, Piece::Other));
+            break;
+        }
+        regions.push((at, next, piece_of(info.State, info.Type)));
+        at = next;
+    }
+    block_runs(from, to, &regions)
+}
+
+/// [`protect_run`] for the blocks of `[from, to)` that are a view or a
+/// hole; committed memory that is no view is left as it is.
+///
+/// [`guard`] asks whether a range is a view once, about its first pages
+/// that are there, and not at all of a range whose first block the guards
+/// hold. Every block of the range is then made read-only where the call
+/// succeeds, and it succeeds on a thread's stack or a heap as well. Such a
+/// block is in no set of the guards', so each asking reports it written
+/// and asks about it again.
+fn protect_views(g: &mut Guards, from: usize, to: usize) {
+    for (a, b, kind) in pieces(from, to) {
+        if kind == Piece::Other {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(
+                    "write watch: {:#x}..{:#x} is committed and no view, left unguarded (in a run to guard {:#x}..{:#x}; said 4 times)",
+                    a * BLOCK,
+                    b * BLOCK,
+                    from * BLOCK,
+                    to * BLOCK,
+                );
+            }
+            continue;
+        }
+        protect_run(g, a, b);
+    }
+}
+
+/// Makes blocks `[from, to)` read-only ([`protect_run`]). Under Wine the
+/// system is asked first what is there ([`protect_views`]): an address the
+/// title gave back can be another allocation's by the time its range is
+/// guarded again (a thread's stack was seen there), and a read-only stack
+/// ends the process at the thread's next push.
+fn protect(g: &mut Guards, from: usize, to: usize) {
+    if crate::host::on_wine() {
+        protect_views(g, from, to);
+    } else {
+        protect_run(g, from, to);
+    }
+}
+
 /// Makes blocks `[from, to)` read-only and notes them guarded and clean;
 /// block by block if they span views, leaving out any that fail, and
 /// noting those not committed (unmapped) absent.
-fn protect(g: &mut Guards, from: usize, to: usize) {
+fn protect_run(g: &mut Guards, from: usize, to: usize) {
     let _zone = larp_tracy::zone!("guards: protect blocks");
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
@@ -993,22 +1213,21 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let mut others = Vec::new();
-    for block in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
-        let aliases = crate::titleviews::aliases_of_block(block * BLOCK);
-        if aliases.len() < MANY_VIEWS {
-            others.extend(aliases.into_iter().map(|a| a / BLOCK));
-        }
-    }
-    if others.is_empty() {
+    // The guards' lock, then the views' (the order `protect_aliases`
+    // takes them in). With no block noted clean there is none to note
+    // written: a frame reset maps some 28,000 views, of 5 to 33 or more
+    // blocks each, whose aliases are not looked up then.
+    let mut g = guards();
+    if g.clean.is_empty() {
         return;
     }
-    let mut g = guards();
-    for block in others {
+    let g = &mut *g;
+    crate::titleviews::aliases_of_range(at, len, MANY_VIEWS, |a| {
+        let block = a / BLOCK;
         if g.protected.contains(&block) && g.clean.remove(&block) {
             ALIASES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-    }
+    });
 }
 
 /// Whether every block of `[at, at + len)` is one we made read-only
@@ -2074,6 +2293,87 @@ pub(crate) mod calls {
 }
 
 #[cfg(test)]
+mod adaptive_hot_tests {
+    #[test]
+    fn adaptive_hot_window_scales_and_clamps_by_frame_time() {
+        assert!((super::adaptive_hot_ms(5.0) - 20.0).abs() < 1e-6);
+        assert!((super::adaptive_hot_ms(16.0) - 28.0).abs() < 1e-6);
+        assert!((super::adaptive_hot_ms(33.3) - 58.275).abs() < 1e-6);
+        assert!((super::adaptive_hot_ms(65.0) - 113.75).abs() < 1e-6);
+        assert!((super::adaptive_hot_ms(150.0) - 200.0).abs() < 1e-6);
+    }
+
+    /// Unset under Wine, a block rests a fixed 20 ms; adaptive only
+    /// when asked for.
+    #[test]
+    fn wine_rests_a_fixed_20_ms_unless_asked() {
+        use super::{HotPolicy, hot_policy_for};
+        use std::time::Duration;
+        assert_eq!(
+            hot_policy_for(None, true),
+            HotPolicy::Fixed(Duration::from_millis(20))
+        );
+        assert_eq!(
+            hot_policy_for(Some(" Adaptive "), true),
+            HotPolicy::Adaptive
+        );
+        assert_eq!(hot_policy_for(Some("adaptive"), false), HotPolicy::Adaptive);
+        assert_eq!(
+            hot_policy_for(Some("adapt"), true),
+            HotPolicy::Fixed(Duration::from_millis(20))
+        );
+    }
+
+    /// Negative, infinite and not-a-number values keep the default, as any
+    /// other text that is not a number does; `0` and a positive value apply.
+    #[test]
+    fn invalid_hot_values_keep_the_default() {
+        use super::{HotPolicy, hot_policy_for};
+        use std::time::Duration;
+        let mut wrong = Vec::new();
+        for text in [
+            "NaN", "nan", "NAN", "inf", "-inf", "infinity", "1e400", "-1e400", "-1", "-0.5",
+            "fast", "",
+        ] {
+            for (wine, default) in [
+                (true, HotPolicy::Fixed(super::WINE_HOT)),
+                (false, HotPolicy::Off),
+            ] {
+                let policy = hot_policy_for(Some(text), wine);
+                if policy != default {
+                    wrong.push((text, wine, policy));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "not the default (text, wine, policy): {wrong:?}"
+        );
+        assert_eq!(hot_policy_for(None, false), HotPolicy::Off);
+        assert_eq!(hot_policy_for(Some("0"), true), HotPolicy::Off);
+        assert_eq!(hot_policy_for(Some("-0"), true), HotPolicy::Off);
+        assert_eq!(hot_policy_for(Some("0.0"), true), HotPolicy::Off);
+        assert_eq!(hot_policy_for(Some("1e-7"), true), HotPolicy::Off);
+        assert_eq!(
+            hot_policy_for(Some("+500"), true),
+            HotPolicy::Fixed(Duration::from_millis(500))
+        );
+        assert_eq!(
+            hot_policy_for(Some(" 500 "), true),
+            HotPolicy::Fixed(Duration::from_millis(500))
+        );
+        assert_eq!(
+            hot_policy_for(Some("250"), false),
+            HotPolicy::Fixed(Duration::from_millis(250))
+        );
+        assert_eq!(
+            hot_policy_for(Some("1e9"), true),
+            HotPolicy::Fixed(Duration::from_secs(10))
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2285,6 +2585,99 @@ mod tests {
     }
 
     #[test]
+    fn only_committed_memory_that_is_no_view_is_other_memory() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_FREE, MEM_MAPPED, MEM_PRIVATE, MEM_RESERVE};
+        assert_eq!(piece_of(MEM_COMMIT, MEM_MAPPED), Piece::View);
+        // A thread's stack, a heap.
+        assert_eq!(piece_of(MEM_COMMIT, MEM_PRIVATE), Piece::Other);
+        assert_eq!(piece_of(MEM_RESERVE, MEM_MAPPED), Piece::Hole);
+        assert_eq!(piece_of(MEM_RESERVE, MEM_PRIVATE), Piece::Hole);
+        assert_eq!(piece_of(MEM_FREE, 0), Piece::Hole);
+    }
+
+    #[test]
+    fn a_block_with_a_page_of_other_memory_in_it_is_other_memory() {
+        let b = BLOCK;
+        // A view, then another allocation, then a view.
+        let regions = [(10 * b, 12 * b, Piece::View), (12 * b, 14 * b, Piece::Other), (14 * b, 16 * b, Piece::View)];
+        assert_eq!(block_runs(10, 16, &regions), [(10, 12, Piece::View), (12, 14, Piece::Other), (14, 16, Piece::View)]);
+        // Regions that meet inside a block: the block is the later kind.
+        let regions = [(10 * b, 11 * b + 4096, Piece::View), (11 * b + 4096, 13 * b, Piece::Other)];
+        assert_eq!(block_runs(10, 13, &regions), [(10, 11, Piece::View), (11, 13, Piece::Other)]);
+        // A view with a hole in a block stays a view for `protect_run` to
+        // try, and what no region names is a hole.
+        let regions = [(10 * b, 10 * b + 4096, Piece::Hole), (10 * b + 4096, 11 * b, Piece::View)];
+        assert_eq!(block_runs(10, 12, &regions), [(10, 11, Piece::View), (11, 12, Piece::Hole)]);
+        // Regions that reach outside the run are cut to it.
+        assert_eq!(block_runs(10, 12, &[(0, 100 * b, Piece::View)]), [(10, 12, Piece::View)]);
+        assert_eq!(block_runs(10, 10, &[]), []);
+    }
+
+    /// Against real memory: a view with another allocation right behind it,
+    /// guarded as one run. The view's blocks are made read-only and noted;
+    /// the other allocation keeps its protection and is in no set.
+    #[test]
+    fn a_run_from_a_view_into_other_memory_guards_the_view_alone() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
+            MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFileEx, PAGE_READONLY, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc,
+            VirtualFree, VirtualQuery,
+        };
+        let half = 4 * BLOCK;
+        let protection = |at: usize| {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+            info.Protect
+        };
+        // SAFETY: memory of this test's own, given back below.
+        unsafe {
+            let mapping =
+                CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, half as u32, std::ptr::null());
+            assert!(!mapping.is_null());
+            // An address with room for both: found by reserving it, then
+            // given back and taken again as a view and an allocation (another
+            // thread may take it in between, so a few tries).
+            let mut placed = None;
+            for _ in 0..64 {
+                let base = VirtualAlloc(std::ptr::null(), 2 * half, MEM_RESERVE, PAGE_READWRITE) as usize;
+                assert_ne!(base, 0);
+                VirtualFree(base as *mut _, 0, MEM_RELEASE);
+                let view = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, half, base as *const _);
+                if view.Value.is_null() {
+                    continue;
+                }
+                let other = VirtualAlloc((base + half) as *const _, half, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if other.is_null() {
+                    UnmapViewOfFile(view);
+                    continue;
+                }
+                placed = Some(base);
+                break;
+            }
+            let base = placed.expect("a view with an allocation right behind it");
+            let first = base / BLOCK;
+            assert_eq!(pieces(first, first + 8), [(first, first + 4, Piece::View), (first + 4, first + 8, Piece::Other)]);
+
+            let mut g = empty_guards();
+            protect_views(&mut g, first, first + 8);
+            assert_eq!(g.protected.iter().copied().collect::<Vec<_>>(), (first..first + 4).collect::<Vec<_>>());
+            assert_eq!(g.clean, g.protected);
+            assert!(g.absent.is_empty());
+            assert_eq!(protection(base), PAGE_READONLY);
+            assert_eq!(protection(base + half), PAGE_READWRITE);
+            // Still written like any memory of its owner's.
+            ((base + half) as *mut u8).write_volatile(1);
+
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut _ });
+            VirtualFree((base + half) as *mut _, 0, MEM_RELEASE);
+            CloseHandle(mapping);
+        }
+    }
+
+    #[test]
     fn first_missing_and_missing_runs_match_reference() {
         let full: BTreeSet<usize> = (100..200).collect();
         assert_eq!(first_missing(&full, 100, 200), 200);
@@ -2493,6 +2886,119 @@ mod tests {
             "watch ahead lookup (256 runs x {} queries): old={old_ahead_ms:.2} ms -> new={new_ahead_ms:.2} ms ({:.2}x)",
             ROUNDS * queries.len(),
             old_ahead_ms / new_ahead_ms
+        );
+    }
+
+    #[test]
+    fn asked_any_and_writes_ahead_into_reuse_buffer_and_honor_ahead_bounds() {
+        let mut j = Journal {
+            asked: 42,
+            written: BTreeMap::new(),
+            found: Vec::new(),
+            ahead: vec![(10, 20), (30, 40)],
+            ahead_asked: 42,
+            kept: false,
+        };
+        j.written.insert(12, 39);
+        j.written.insert(15, 42);
+        j.written.insert(35, 41);
+
+        // Uncovered range returns None without touching `out`.
+        let mut out = Vec::with_capacity(16);
+        let cap_before = out.capacity();
+        assert_eq!(asked_any_in(&j, 5, 15, |_, _| true), None);
+        assert_eq!(writes_ahead_into(&j, 20, 30, &mut out), None);
+        assert!(out.is_empty());
+
+        // Covered range checks predicate without allocating.
+        assert_eq!(asked_any_in(&j, 10, 20, |_, w| w >= 42), Some(true));
+        assert_eq!(asked_any_in(&j, 10, 20, |_, w| w > 42), Some(false));
+        assert_eq!(asked_any_in(&j, 16, 20, |_, _| true), Some(false));
+
+        // Covered writes fill `out` in order and preserve caller capacity across reuse.
+        assert_eq!(writes_ahead_into(&j, 10, 20, &mut out), Some(42));
+        assert_eq!(out, vec![(12, 39), (15, 42)]);
+        out.clear();
+        assert_eq!(writes_ahead_into(&j, 30, 40, &mut out), Some(42));
+        assert_eq!(out, vec![(35, 41)]);
+        assert_eq!(out.capacity(), cap_before);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_asked_any_and_writes_into_zero_alloc() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut j = Journal {
+            asked: 100,
+            written: BTreeMap::new(),
+            found: Vec::new(),
+            ahead: vec![(0, 4096)],
+            ahead_asked: 100,
+            kept: false,
+        };
+        for p in (0..4096).step_by(2) {
+            j.written.insert(p, if p % 64 == 0 { 100 } else { 50 });
+        }
+
+        const QUERIES: usize = 200_000;
+        let ranges: Vec<(usize, usize)> = (0..64).map(|i| (i * 64, i * 64 + 64)).collect();
+
+        // 1. asked() allocating Vec vs asked_any_in() short-circuiting without allocation.
+        let t0 = Instant::now();
+        let mut old_any = 0usize;
+        for i in 0..QUERIES {
+            let (first, last) = ranges[i & 63];
+            let hit = ahead_covers(&j.ahead, first, last).then(|| {
+                let v: Vec<(usize, u64)> =
+                    j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+                black_box(&v).iter().any(|&(_, w)| w >= 100)
+            });
+            old_any += usize::from(hit == Some(true));
+        }
+        let old_any_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut new_any = 0usize;
+        for i in 0..QUERIES {
+            let (first, last) = ranges[i & 63];
+            let hit = asked_any_in(black_box(&j), first, last, |_, w| w >= 100);
+            new_any += usize::from(hit == Some(true));
+        }
+        let new_any_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_any, new_any);
+
+        // 2. writes() allocating fresh Vec per call vs writes_ahead_into() reusing scratch Vec.
+        let t2 = Instant::now();
+        let mut old_pages = 0usize;
+        for i in 0..QUERIES {
+            let (first, last) = ranges[i & 63];
+            let v: Vec<(usize, u64)> =
+                j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+            old_pages += black_box(&v).len();
+        }
+        let old_writes_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let t3 = Instant::now();
+        let mut new_pages = 0usize;
+        let mut scratch = Vec::new();
+        for i in 0..QUERIES {
+            let (first, last) = ranges[i & 63];
+            scratch.clear();
+            let _ = writes_ahead_into(black_box(&j), first, last, &mut scratch);
+            new_pages += black_box(&scratch).len();
+        }
+        let new_writes_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_pages, new_pages);
+
+        println!(
+            "watch asked_any vs allocating asked (32 entries/range x {QUERIES}): old={old_any_ms:.2} ms -> new={new_any_ms:.2} ms ({:.2}x)",
+            old_any_ms / new_any_ms
+        );
+        println!(
+            "watch writes_into vs allocating writes (32 entries/range x {QUERIES}): old={old_writes_ms:.2} ms -> new={new_writes_ms:.2} ms ({:.2}x)",
+            old_writes_ms / new_writes_ms
         );
     }
 }

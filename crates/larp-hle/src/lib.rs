@@ -28,16 +28,47 @@ macro_rules! assert_layout {
     }};
 }
 
+/// `println!` and `eprintln!` for this crate, over `larp_core::out`: the
+/// standard ones panic when the write fails (a closed pipe, a full disk),
+/// which from a hook the title calls ends the game. Defined before the
+/// modules, so every one of them says its lines through these. (Tests
+/// keep the standard ones, whose lines the test harness captures.)
+#[cfg(not(test))]
+macro_rules! println {
+    ($($line:tt)*) => {
+        ::larp_core::out::stdout(format_args!($($line)*))
+    };
+}
+// (In some builds only the tests say a line to the standard error.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {
+        ::larp_core::out::stderr(format_args!($($line)*))
+    };
+}
+
+mod achievements;
 pub mod firstperson;
+pub mod fov;
 mod host;
 pub mod mousehook;
+pub mod screenfx;
 pub mod modules;
+pub mod inputnames;
 mod registry;
+pub mod playtime;
 pub mod rainrange;
+pub mod namehash;
 pub mod runtime;
 pub mod mapmouse;
+pub mod memcheck;
+pub mod scriptevents;
 pub mod settings;
+pub mod weather;
+pub mod spatial_fallback;
 pub mod vehicle;
+pub mod actionnames;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
@@ -54,7 +85,10 @@ pub use larp_gpu::slfg;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
+pub use larp_gpu::on_wine;
 pub use larp_gpu::reflex;
+pub use larp_gpu::antilag;
+pub use larp_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;
@@ -112,5 +146,37 @@ impl ImportResolver for HleResolver {
             },
             None => Resolution::Missing,
         }
+    }
+}
+
+/// A hook's after stub (`mapmouse`, `vehicle`, `mousehook`) ran on a thread
+/// with no call of the hooked function pending: the return address it would
+/// put back is lost, so the title cannot go on. Said in the log and the
+/// crash log before the process ends (`abort` runs no handler that would
+/// write either, and a report of a silent exit has nothing to go on).
+pub(crate) fn hook_return_lost(hook: &str) -> ! {
+    let text = hook_return_lost_text(hook, std::thread::current().name());
+    tracing::error!("{text}");
+    larp_loader::log_crash(&text);
+    std::process::abort();
+}
+
+fn hook_return_lost_text(hook: &str, thread: Option<&str>) -> String {
+    format!(
+        "larp: {hook} returned on thread {} with no call of it pending (its return address is lost); ending",
+        thread.unwrap_or("?")
+    )
+}
+
+#[cfg(test)]
+mod hook_return_lost_tests {
+    #[test]
+    fn the_crash_log_names_the_hook_and_the_thread() {
+        let text = super::hook_return_lost_text("the map camera hook", Some("title 7"));
+        assert!(
+            text.starts_with("larp: the map camera hook returned on thread title 7 "),
+            "{text}"
+        );
+        assert!(super::hook_return_lost_text("x", None).contains("thread ?"));
     }
 }

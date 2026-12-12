@@ -62,6 +62,8 @@ thread_local! {
     /// Detoured functions under way on this thread with the flag 0, and the
     /// index byte the thread had before its first added run.
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// The number of added slots captured by the outermost `begin`.
+    static ADDED_SNAPSHOT: Cell<usize> = const { Cell::new(0) };
     static INDEX_WAS: Cell<u8> = const { Cell::new(0) };
     /// The thread's two bytes are an added slot's now.
     static FAKED: Cell<bool> = const { Cell::new(false) };
@@ -103,14 +105,25 @@ extern "C" fn begin(entry: *const Entry) -> u32 {
     if depth > 0 {
         return 0;
     }
-    ADDED_COUNT.load(Ordering::Relaxed) as u32
+    snapshot_added_count() as u32
+}
+
+fn snapshot_added_count() -> usize {
+    let count = ADDED_COUNT.load(Ordering::Acquire);
+    ADDED_SNAPSHOT.with(|snapshot| snapshot.set(count));
+    count
+}
+
+fn replay_slot(left: u32) -> Option<usize> {
+    ADDED_SNAPSHOT.with(|snapshot| snapshot.get().checked_sub(left as usize))
 }
 
 /// Before each added run (`left` of them still to make, this one counted):
 /// the thread's bytes say it records for that slot.
 extern "C" fn pass(_entry: *const Entry, left: u32) {
-    let count = ADDED_COUNT.load(Ordering::Relaxed);
-    let Some(slot) = count.checked_sub(left as usize) else { return };
+    let Some(slot) = replay_slot(left) else {
+        return;
+    };
     let block = block();
     // SAFETY: the title's TLS block of this thread, which a thread running
     // title code has, at the offsets of the title's two bytes.
@@ -145,7 +158,11 @@ extern "C" fn end(entry: *const Entry) {
     // SAFETY: an entry of `replay_install`, never freed.
     let dirty = unsafe { (*entry).dirty };
     if dirty == 0 {
-        DEPTH.set(DEPTH.get() - 1);
+        let depth = DEPTH.get() - 1;
+        DEPTH.set(depth);
+        if depth == 0 {
+            ADDED_SNAPSHOT.with(|snapshot| snapshot.set(0));
+        }
         return;
     }
     for added in &ADDED[..ADDED_COUNT.load(Ordering::Acquire)] {
@@ -192,11 +209,17 @@ std::arch::global_asm!(
         .seh_proc larp_replay_thunk
     larp_replay_thunk:
         mov rax, gs:[0x58]
+        test rax, rax
+        jz 5f
         add rax, [rip + {tls_slot}]
         mov rax, [rax]
+        test rax, rax
+        jz 5f
         add rax, [rip + {flag_at}]
         cmp byte ptr [rax], 0
-        je 2f
+        jne 5f
+        jmp 2f
+    5:
         jmp qword ptr [r11]
     2:
         push rbp
@@ -281,12 +304,26 @@ unsafe extern "C" {
 /// # Safety
 /// `[target, end)` is mapped code that starts at an instruction.
 unsafe fn displaced(target: usize, end: usize) -> Option<(Vec<u8>, Vec<usize>)> {
-    // SAFETY: by contract.
-    let code = unsafe { std::slice::from_raw_parts(target as *const u8, end - target) };
-    let mut decoder = Decoder::with_ip(64, code, target as u64, DecoderOptions::NONE);
+    let code_len = end.checked_sub(target)?;
+    if target == 0 || code_len < 5 {
+        return None;
+    }
+    // SAFETY: by contract, `[target, end)` is mapped code.
+    let code = unsafe { std::slice::from_raw_parts(target as *const u8, code_len) };
+    displaced_in(code, target as u64)
+}
+
+fn displaced_in(code: &[u8], target: u64) -> Option<(Vec<u8>, Vec<usize>)> {
+    if code.len() < 5 {
+        return None;
+    }
+    let mut decoder = Decoder::with_ip(64, code, target, DecoderOptions::NONE);
     let mut len = 0;
     let mut relative = Vec::new();
     while len < 5 {
+        if !decoder.can_decode() {
+            return None;
+        }
         let ins = decoder.decode();
         if ins.is_invalid() {
             return None;
@@ -307,14 +344,15 @@ unsafe fn displaced(target: usize, end: usize) -> Option<(Vec<u8>, Vec<usize>)> 
         }
         len += ins.len();
     }
+    let displaced_end = target.checked_add(len as u64)?;
     while decoder.can_decode() {
         let ins = decoder.decode();
         if ins.is_invalid() {
             break;
         }
         if matches!(ins.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch) {
-            let to = ins.near_branch_target() as usize;
-            if to > target && to < target + len {
+            let to = ins.near_branch_target();
+            if to >= target && to < displaced_end {
                 return None;
             }
         }
@@ -400,7 +438,14 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
     let mut old = 0u32;
     // SAFETY: the allocation above.
     unsafe {
-        VirtualProtect(stubs as *const _, bytes, PAGE_EXECUTE_READ, &mut old);
+        if VirtualProtect(stubs as *const _, bytes, PAGE_EXECUTE_READ, &mut old) == 0 {
+            // The stubs are the hooks handed out below: an executable page
+            // they must be, or the first call through them faults.
+            return functions
+                .iter()
+                .map(|&(target, ..)| (target, DetourError::Protect(stubs)))
+                .collect();
+        }
         FlushInstructionCache(GetCurrentProcess(), stubs as *const _, bytes);
     }
     for (i, &(target, end, _)) in functions.iter().enumerate() {
@@ -418,4 +463,84 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         }
     }
     failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_passes_use_the_count_captured_by_begin() {
+        let previous_count = ADDED_COUNT.swap(2, Ordering::Relaxed);
+        let previous_snapshot = ADDED_SNAPSHOT.with(|snapshot| snapshot.replace(0));
+
+        let captured = snapshot_added_count();
+        ADDED_COUNT.store(4, Ordering::Relaxed);
+        let slots = [
+            replay_slot(2),
+            replay_slot(1),
+            replay_slot(0),
+            replay_slot(3),
+        ];
+
+        ADDED_SNAPSHOT.with(|snapshot| snapshot.set(previous_snapshot));
+        ADDED_COUNT.store(previous_count, Ordering::Relaxed);
+
+        assert_eq!(captured, 2);
+        assert_eq!(slots, [Some(0), Some(1), Some(2), None]);
+    }
+
+    #[test]
+    fn displaced_rejects_inverted_null_and_too_short_ranges() {
+        // SAFETY: invalid/short ranges return `None` before creating any slice.
+        unsafe {
+            assert_eq!(displaced(0, 16), None);
+            assert_eq!(displaced(0x1000, 0x0ff0), None);
+            assert_eq!(displaced(0x1000, 0x1004), None);
+        }
+        assert_eq!(displaced_in(&[0x90; 4], 0x1000), None);
+    }
+
+    #[test]
+    fn displaced_rejects_internal_branches_into_entry_and_interior_only() {
+        let target = 0x1_4000_1000u64;
+        // Prologue: `sub rsp, 0x28` (4 B) + `test rcx, rcx` (3 B) -> 7 displaced bytes.
+        let prologue = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9];
+
+        // Conditional branch back to `target` itself (`jne -9`).
+        let mut cond_to_entry = prologue.to_vec();
+        cond_to_entry.extend_from_slice(&[0x75, 0xF7, 0xC3]);
+        assert_eq!(displaced_in(&cond_to_entry, target), None);
+
+        // Unconditional loop back to `target` (`jmp -9`).
+        let mut jmp_to_entry = prologue.to_vec();
+        jmp_to_entry.extend_from_slice(&[0xEB, 0xF7, 0xC3]);
+        assert_eq!(displaced_in(&jmp_to_entry, target), None);
+
+        // Conditional branch into displaced interior `target + 4` (`jne -5`).
+        let mut cond_to_interior = prologue.to_vec();
+        cond_to_interior.extend_from_slice(&[0x75, 0xFB, 0xC3]);
+        assert_eq!(displaced_in(&cond_to_interior, target), None);
+
+        // Branch right after the displaced prefix (`target + 7`) is safe to detour.
+        let mut branch_after_prefix = prologue.to_vec();
+        branch_after_prefix.extend_from_slice(&[0x90, 0x75, 0xFD, 0xC3]);
+        assert_eq!(displaced_in(&branch_after_prefix, target), Some((prologue.to_vec(), Vec::new())));
+    }
+
+    #[test]
+    fn displaced_tracks_rip_relative_and_direct_call_offsets_and_guards_overflow() {
+        let target = 0x1_4000_2000u64;
+
+        // `mov rax, [rip + 0x10]; ret` -> 7 bytes, disp32 at offset 3.
+        let rip_rel = [0x48, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00, 0xC3];
+        assert_eq!(displaced_in(&rip_rel, target), Some((rip_rel[..7].to_vec(), vec![3])));
+
+        // `call rel32; ret` -> 5 bytes, rel32 at offset 1.
+        let direct_call = [0xE8, 0x20, 0x00, 0x00, 0x00, 0xC3];
+        assert_eq!(displaced_in(&direct_call, target), Some((direct_call[..5].to_vec(), vec![1])));
+
+        // `target + len` overflowing u64 must be refused rather than wrapping.
+        assert_eq!(displaced_in(&rip_rel, u64::MAX - 4), None);
+    }
 }

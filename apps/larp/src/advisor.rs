@@ -8,21 +8,17 @@
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
 #[cfg(windows)]
-pub fn check() {
-    if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+pub fn check(heap: Option<Option<u32>>, own_exe: Option<&std::path::Path>) {
+    if larp_hle::on_wine() || std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
 
     // 1. NVIDIA shader heap check
-    let own = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "larp.exe".to_owned());
-    if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
-        if heap_mb.is_none_or(|mb| mb < 1024) {
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
-        }
+    if let Some(heap_mb) = heap
+        && heap_mb.is_none_or(|mb| mb < 1024)
+    {
+        eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
+        eprintln!("{}", heap_fix_for(own_exe));
     }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
@@ -31,8 +27,54 @@ pub fn check() {
     }
 }
 
+/// Resolves the executable path for [`nv_heap_fix`], preferring `own_exe`
+/// captured before `LARP_HOST_NAME` masks `std::env::current_exe()`.
+#[cfg(any(windows, test))]
+pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>) -> String {
+    let fallback;
+    let exe = match own_exe {
+        Some(path) => Some(path),
+        None => {
+            fallback = std::env::current_exe().ok();
+            fallback.as_deref()
+        }
+    };
+    nv_heap_fix(exe)
+}
+
+/// The shader heap fix with this `larp.exe` named in full. An administrator
+/// PowerShell starts in `System32`, where a bare `larp.exe` is not found.
+#[cfg(any(windows, test))]
+fn nv_heap_fix(exe: Option<&std::path::Path>) -> String {
+    let exe = exe.map_or_else(|| "larp.exe".to_owned(), |path| path.display().to_string());
+    larp_core::i18n::format("advisor.nv_heap_fix", &[&nv_heap_command(&exe)])
+}
+
+/// `nv-profile --mb 2048` for `exe`: the bare path when it needs no quoting,
+/// which runs in cmd.exe and PowerShell alike; otherwise a PowerShell call
+/// with the path as a literal single-quoted string (quotes doubled), so `$`
+/// and backticks in a folder name are not expanded.
+#[cfg(any(windows, test))]
+fn nv_heap_command(exe: &str) -> String {
+    let bare = exe
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
+    if bare {
+        return format!("{exe} nv-profile --mb 2048");
+    }
+    let mut quoted = String::with_capacity(exe.len() + 2);
+    for c in exe.chars() {
+        // PowerShell also reads the typographic single quotes as quotes.
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    format!("& '{quoted}' nv-profile --mb 2048")
+}
+
 #[cfg(not(windows))]
-pub fn check() {}
+pub fn check(_heap: Option<Option<u32>>, _own_exe: Option<&std::path::Path>) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -115,6 +157,48 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::parse_smbios_ram_below_rated;
+
+    use super::nv_heap_command;
+
+    #[test]
+    fn heap_command_is_the_bare_path_when_no_quoting_is_needed() {
+        assert_eq!(
+            nv_heap_command(r"D:\Games\Larp\bin\larp.exe"),
+            r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"
+        );
+    }
+
+    #[test]
+    fn heap_command_single_quotes_a_path_with_a_space() {
+        assert_eq!(
+            nv_heap_command(r"C:\Games\My Larp\Larp\bin\larp.exe"),
+            r"& 'C:\Games\My Larp\Larp\bin\larp.exe' nv-profile --mb 2048"
+        );
+    }
+
+    #[test]
+    fn heap_command_keeps_dollar_literal_and_doubles_single_quotes() {
+        assert_eq!(
+            nv_heap_command(r"D:\$old\O'Neil\larp.exe"),
+            r"& 'D:\$old\O''Neil\larp.exe' nv-profile --mb 2048"
+        );
+        assert_eq!(
+            nv_heap_command("D:\\a`b\\O\u{2019}s\\larp.exe"),
+            "& 'D:\\a`b\\O\u{2019}\u{2019}s\\larp.exe' nv-profile --mb 2048"
+        );
+    }
+
+    #[test]
+    fn heap_fix_without_a_path_still_gives_a_command() {
+        assert!(super::nv_heap_fix(None).ends_with("larp.exe nv-profile --mb 2048"));
+    }
+
+    #[test]
+    fn heap_fix_for_prefers_pre_alias_path() {
+        let own = std::path::Path::new(r"D:\Games\Larp\bin\larp.exe");
+        let cmd = super::heap_fix_for(Some(own));
+        assert!(cmd.ends_with(r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"), "{cmd}");
+    }
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; 0x28];

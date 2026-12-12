@@ -72,6 +72,7 @@ static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
@@ -132,28 +133,47 @@ impl Ring {
         }
     }
 
+    /// Pushes a mixer frame's samples in contiguous runs: one `push` per
+    /// mixer frame ran two integer divides per sample on the title's mixer
+    /// thread (a hard audio deadline), where a run copy needs two divides
+    /// per call whatever the sample count.
     fn push(&mut self, left: &[f32], right: &[f32]) {
         let cap = self.data.len();
-        for (&l, &r) in left.iter().zip(right) {
-            if self.len == cap {
-                self.start = (self.start + 1) % cap;
-                self.len -= 1;
-                self.dropped += 1;
+        let total = left.len().min(right.len());
+        let mut done = 0;
+        while done < total {
+            // Drop the oldest frames the new ones will not fit beside (when
+            // the ring is full, each new frame evicts the oldest one, as it
+            // did per sample before).
+            let overflow = (total - done).saturating_sub(cap - self.len);
+            if overflow > 0 {
+                let drop = overflow.min(self.len);
+                self.start = (self.start + drop) % cap;
+                self.len -= drop;
+                self.dropped += drop as u64;
             }
-            self.data[(self.start + self.len) % cap] = [l, r];
-            self.len += 1;
-            self.peak = self.peak.max(l.abs()).max(r.abs());
+            // Copy as far as the samples, the room, and the wrap allow.
+            let head = (self.start + self.len) % cap;
+            let take = (total - done).min(cap - self.len).min(cap - head);
+            let (chunk_l, chunk_r) = (&left[done..done + take], &right[done..done + take]);
+            for (i, (&l, &r)) in chunk_l.iter().zip(chunk_r).enumerate() {
+                self.data[head + i] = [l, r];
+                self.peak = self.peak.max(l.abs()).max(r.abs());
+            }
+            done += take;
+            self.len += take;
         }
         self.frames += 1;
     }
 
-    /// Takes up to `out.len()` frames; returns how many.
+    /// Takes up to `out.len()` frames; returns how many. At most two
+    /// contiguous copies: to the end of the ring, then its wrapped start.
     fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
         let n = out.len().min(self.len);
         let cap = self.data.len();
-        for (i, o) in out[..n].iter_mut().enumerate() {
-            *o = self.data[(self.start + i) % cap];
-        }
+        let first = n.min(cap - self.start);
+        out[..first].copy_from_slice(&self.data[self.start..self.start + first]);
+        out[first..n].copy_from_slice(&self.data[..n - first]);
         self.start = (self.start + n) % cap;
         self.len -= n;
         n
@@ -195,13 +215,29 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
     }
 }
 
+/// The actuator gain's range in dB, for the variable and the F10 row alike.
+const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
+
+/// The linear actuator gain for `db`, clamped to [`GAIN_DB_RANGE`]; `None`
+/// for NaN or an infinity.
+fn linear_gain(db: f32) -> Option<f32> {
+    db.is_finite().then(|| 10f32.powf(db.clamp(*GAIN_DB_RANGE.start(), *GAIN_DB_RANGE.end()) / 20.0))
+}
+
+/// The start gain from `LARP_HAPTICS_GAIN_DB`'s text: [`DEFAULT_GAIN_DB`]
+/// when it is unset or not a number, and clamped like the F10 row, so a
+/// value such as `40` cannot turn every effect into a clipped full-strength
+/// buzz.
+fn gain_from_text(text: Option<&str>) -> f32 {
+    let db = text.and_then(|v| v.trim().parse::<f32>().ok()).filter(|db| db.is_finite());
+    if let Some(db) = db.filter(|db| !GAIN_DB_RANGE.contains(db)) {
+        tracing::warn!(db, "LARP_HAPTICS_GAIN_DB is outside -24..+24 dB; clamped");
+    }
+    db.and_then(linear_gain).unwrap_or_else(|| 10f32.powf(DEFAULT_GAIN_DB / 20.0))
+}
+
 fn gain_from_env() -> f32 {
-    let db = std::env::var("LARP_HAPTICS_GAIN_DB")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|db| db.is_finite())
-        .unwrap_or(DEFAULT_GAIN_DB);
-    10f32.powf(db / 20.0)
+    gain_from_text(std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref())
 }
 
 /// The `PadHaptics` group, once the title has made it.
@@ -343,10 +379,69 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
 /// on USB replug instead of waiting out the 3-second retry sleep.
 #[cfg(windows)]
 pub(super) fn on_playstation_connected() {
-    if HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
+    if HOOKED.load(Ordering::Acquire)
+        && !STOPPING.load(Ordering::Acquire)
+        && !LIVE_DISABLED.load(Ordering::Acquire)
+    {
         start_player();
         wake_player();
     }
+}
+
+/// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
+pub(super) fn set_gain_db(db: f32) {
+    if let Some(linear) = linear_gain(db) {
+        GAIN.store(linear.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Whether the PadHaptics mixer hook is installed (so live toggling is available).
+#[cfg(windows)]
+pub(super) fn is_hooked() -> bool {
+    HOOKED.load(Ordering::Acquire)
+}
+
+/// Applies a live USB PadHaptics mode (`"0"`, `"1"`, or `"auto"`) from the F10
+/// menu. Returns `true` if applied immediately, or `false` if the mixer hook
+/// was disabled at startup (requires restart).
+#[cfg(windows)]
+pub(super) fn set_live_mode(mode: &str) -> bool {
+    if !HOOKED.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire) {
+        return false;
+    }
+    match parse_haptics_setting(Some(mode)) {
+        HapticsSetting::Off => {
+            LIVE_DISABLED.store(true, Ordering::Release);
+            ACTIVE.store(false, Ordering::Release);
+            if let Some(ring) = lock().as_mut() {
+                ring.clear();
+            }
+        }
+        HapticsSetting::ForceOn => {
+            LIVE_DISABLED.store(false, Ordering::Release);
+            if PLAYER_STARTED.load(Ordering::Acquire) {
+                ACTIVE.store(true, Ordering::Release);
+            } else {
+                start_player();
+            }
+        }
+        HapticsSetting::Auto => {
+            LIVE_DISABLED.store(false, Ordering::Release);
+            if super::playstation::present() {
+                if PLAYER_STARTED.load(Ordering::Acquire) {
+                    ACTIVE.store(true, Ordering::Release);
+                } else {
+                    start_player();
+                }
+            } else {
+                ACTIVE.store(false, Ordering::Release);
+                if let Some(ring) = lock().as_mut() {
+                    ring.clear();
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Stops ring capture and signals the WASAPI player thread to stop on exit.
@@ -366,10 +461,22 @@ pub(super) fn player_started_for_test() -> bool {
     PLAYER_STARTED.load(Ordering::Acquire)
 }
 
+/// Returns the start/stop statics to their fresh-process values, so a test
+/// that started the player or captured frames leaves no latch behind:
+/// `PLAYER_STARTED` is `start_player`'s once-gate, `LOG` is the cached
+/// `LARP_HAPTICS_LOG` switch and `DESCRIBED` its one-shot first-frame
+/// latch, and the ring is dropped (not merely cleared as in `stop`) so
+/// its frame/drop/peak counters reset too. Hook-install state
+/// (`HOOKED`/`IMAGE`/`TRAMPOLINE`) is left alone: there is no unhook path.
 #[cfg(all(windows, test))]
 pub(super) fn reset_for_test() {
-    STOPPING.store(false, Ordering::Release);
+    PLAYER_STARTED.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
+    LIVE_DISABLED.store(false, Ordering::Release);
+    STOPPING.store(false, Ordering::Release);
+    LOG.store(false, Ordering::Release);
+    DESCRIBED.store(false, Ordering::Release);
+    *lock() = None;
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
@@ -779,6 +886,140 @@ mod tests {
     }
 
     #[test]
+    fn ring_push_crosses_the_wrap_in_runs_without_losing_order() {
+        let mut r = Ring::new(4);
+        r.push(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0]);
+        // Six samples into four slots: the oldest two are evicted, in runs,
+        // and the rest keeps its order across the wrap.
+        r.push(&[4.0, 5.0, 6.0], &[4.0, 5.0, 6.0]);
+        assert_eq!(r.dropped, 2);
+        assert_eq!(r.peak, 6.0);
+        let mut out = [[0.0; 2]; 4];
+        assert_eq!(r.pop_into(&mut out), 4);
+        assert_eq!(out, [[3.0, 3.0], [4.0, 4.0], [5.0, 5.0], [6.0, 6.0]]);
+    }
+
+    #[test]
+    fn ring_pop_spans_the_wrap_in_two_copies() {
+        let mut r = Ring::new(4);
+        r.push(&[1.0, 2.0, 3.0, 4.0], &[0.0; 4]);
+        let mut out = [[0.0; 2]; 8];
+        assert_eq!(r.pop_into(&mut out[..3]), 3);
+        // The write position now sits one slot before the ring's end: the
+        // next pop reads the last slot, then wraps to the start.
+        r.push(&[5.0, 6.0], &[0.0; 2]);
+        assert_eq!(r.pop_into(&mut out), 3);
+        assert_eq!(out[..3], [[4.0, 0.0], [5.0, 0.0], [6.0, 0.0]]);
+    }
+
+    #[test]
+    fn ring_push_takes_the_shorter_side_and_counts_one_frame() {
+        let mut r = Ring::new(4);
+        r.push(&[1.0, 2.0, 3.0], &[1.0, 2.0]);
+        assert_eq!(r.frames, 1);
+        let mut out = [[0.0; 2]; 4];
+        assert_eq!(r.pop_into(&mut out), 2);
+        assert_eq!(out[..2], [[1.0, 1.0], [2.0, 2.0]]);
+    }
+
+    #[test]
+    fn ring_push_and_pop_match_the_per_sample_model_across_wraps() {
+        // The per-sample push and pop this replaced, kept here as the model
+        // the run-based copies must agree with.
+        struct Model {
+            data: Vec<[f32; 2]>,
+            start: usize,
+            len: usize,
+            dropped: u64,
+            peak: f32,
+        }
+        impl Model {
+            fn push(&mut self, left: &[f32], right: &[f32]) {
+                let cap = self.data.len();
+                for (&l, &r) in left.iter().zip(right) {
+                    if self.len == cap {
+                        self.start = (self.start + 1) % cap;
+                        self.len -= 1;
+                        self.dropped += 1;
+                    }
+                    self.data[(self.start + self.len) % cap] = [l, r];
+                    self.len += 1;
+                    self.peak = self.peak.max(l.abs()).max(r.abs());
+                }
+            }
+            fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
+                let n = out.len().min(self.len);
+                let cap = self.data.len();
+                for (i, o) in out[..n].iter_mut().enumerate() {
+                    *o = self.data[(self.start + i) % cap];
+                }
+                self.start = (self.start + n) % cap;
+                self.len -= n;
+                n
+            }
+        }
+
+        let cap = 7;
+        let mut ring = Ring::new(cap);
+        let mut model = Model { data: vec![[0.0; 2]; cap], start: 0, len: 0, dropped: 0, peak: 0.0 };
+        let mut state = 0x1234_5678u32;
+        let next = |state: &mut u32| {
+            *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (*state >> 16) as usize
+        };
+
+        let mut sample = 0.0f32;
+        for _ in 0..300 {
+            match next(&mut state) % 3 {
+                0 => {
+                    let n = next(&mut state) % 10;
+                    let (left, right): (Vec<f32>, Vec<f32>) = (0..n)
+                        .map(|_| {
+                            sample += 1.0;
+                            (sample, -sample)
+                        })
+                        .unzip();
+                    ring.push(&left, &right);
+                    model.push(&left, &right);
+                }
+                1 => {
+                    let mut a = [[0.0; 2]; 8];
+                    let mut b = [[0.0; 2]; 8];
+                    let n = next(&mut state) % 8;
+                    let got_ring = ring.pop_into(&mut a[..n]);
+                    let got_model = model.pop_into(&mut b[..n]);
+                    assert_eq!(got_ring, got_model);
+                    assert_eq!(a[..got_ring], b[..got_model]);
+                    // Put what was popped back, so the contents stay
+                    // comparable through the run.
+                    ring.push(
+                        &a[..got_ring].iter().map(|f| f[0]).collect::<Vec<_>>(),
+                        &a[..got_ring].iter().map(|f| f[1]).collect::<Vec<_>>(),
+                    );
+                    model.push(
+                        &b[..got_model].iter().map(|f| f[0]).collect::<Vec<_>>(),
+                        &b[..got_model].iter().map(|f| f[1]).collect::<Vec<_>>(),
+                    );
+                }
+                _ => {
+                    let max = next(&mut state) % cap;
+                    ring.trim(max);
+                    if model.len > max {
+                        let extra = model.len - max;
+                        model.start = (model.start + extra) % cap;
+                        model.len = max;
+                        model.dropped += extra as u64;
+                    }
+                }
+            }
+            assert_eq!(ring.len, model.len, "len after step {}", ring.frames);
+            assert_eq!(ring.start, model.start, "start after step {}", ring.frames);
+            assert_eq!(ring.dropped, model.dropped, "dropped after step {}", ring.frames);
+            assert_eq!(ring.peak, model.peak, "peak after step {}", ring.frames);
+        }
+    }
+
+    #[test]
     fn interleaves_on_channels_3_and_4() {
         let mut out = [9.0f32; 8];
         interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, 4, &mut out);
@@ -862,5 +1103,66 @@ mod tests {
         assert_eq!(parse_haptics_setting(Some("1")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
+    }
+
+    #[test]
+    fn live_gain_updates_linear_scale_and_clamps() {
+        set_gain_db(0.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.0).abs() < 1e-5);
+        set_gain_db(6.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.995_262).abs() < 1e-4);
+        set_gain_db(100.0);
+        let max_scale = 10f32.powf(24.0 / 20.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - max_scale).abs() < 1e-4);
+        set_gain_db(-100.0);
+        let min_scale = 10f32.powf(-24.0 / 20.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
+        set_gain_db(f32::NAN);
+        set_gain_db(f32::INFINITY);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_start_gain_is_clamped_like_the_live_one() {
+        let db = |db: f32| 10f32.powf(db / 20.0);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(close(gain_from_text(Some("40")), db(24.0)));
+        assert!(close(gain_from_text(Some("-100")), db(-24.0)));
+        assert!(close(gain_from_text(Some(" 8 ")), db(8.0)));
+        assert!(close(gain_from_text(Some("0")), 1.0));
+        for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
+            assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
+        }
+    }
+
+    // No seam runs start_player without spawning the real WASAPI player
+    // thread (which enumerates audio endpoints and retries until STOPPING),
+    // so this drives the statics its start/stop/capture paths mutate
+    // directly, like live_gain_updates_linear_scale_and_clamps drives GAIN.
+    #[cfg(windows)]
+    #[test]
+    fn reset_for_test_clears_the_player_latch_log_latches_and_ring() {
+        PLAYER_STARTED.store(true, Ordering::Release);
+        ACTIVE.store(true, Ordering::Release);
+        LIVE_DISABLED.store(true, Ordering::Release);
+        STOPPING.store(true, Ordering::Release);
+        LOG.store(true, Ordering::Release);
+        DESCRIBED.store(true, Ordering::Release);
+        *lock() = Some(Ring::new(4));
+        lock().as_mut().unwrap().push(&[1.0], &[2.0]);
+
+        reset_for_test();
+
+        assert!(!player_started_for_test());
+        assert!(!ACTIVE.load(Ordering::Acquire));
+        assert!(!LIVE_DISABLED.load(Ordering::Acquire));
+        assert!(!STOPPING.load(Ordering::Acquire));
+        assert!(!LOG.load(Ordering::Acquire));
+        assert!(!DESCRIBED.load(Ordering::Acquire));
+        assert!(lock().is_none(), "the ring must return to its fresh None");
+        // start_player's once-gate swaps PLAYER_STARTED and early-returns
+        // when it was already true; after a reset it must admit a start.
+        assert!(!PLAYER_STARTED.swap(true, Ordering::AcqRel));
+        reset_for_test();
     }
 }

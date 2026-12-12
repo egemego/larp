@@ -24,6 +24,20 @@
 //! - [`thread_name`]: names this thread in the profiler;
 //!   [`title_thread_name`] only if it has no name yet.
 
+/// `eprintln!` for this crate without the standard one's panic when the
+/// write fails (a closed pipe, a full disk): this crate runs in the
+/// title's process, where that panic ends the game. As `larp_core::out`,
+/// which this crate does not depend on. Defined before the modules.
+/// (Tests keep the standard one, whose lines the test harness captures.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr().lock(), $($line)*);
+    }};
+}
+
 #[cfg(feature = "tracy")]
 #[doc(hidden)]
 pub use tracy_client as __client;
@@ -52,7 +66,7 @@ pub fn connected() -> bool {
 pub fn wait_for_profiler() {
     #[cfg(feature = "tracy")]
     {
-        let Some(seconds) = std::env::var("LARP_TRACY_WAIT").ok().and_then(|v| v.parse::<f64>().ok()) else {
+        let Some(seconds) = parse_tracy_wait(std::env::var("LARP_TRACY_WAIT").ok().as_deref()) else {
             return;
         };
         let started = std::time::Instant::now();
@@ -68,6 +82,42 @@ pub fn wait_for_profiler() {
     }
 }
 
+/// `LARP_TRACY_WAIT`'s value in seconds; `None` when unset or not a finite,
+/// non-negative number (then nothing waits): Rust parses `inf` and `NaN` as
+/// numbers, but an infinite wait would hang the start until a profiler
+/// connects. Trimmed like the other env numbers: `set LARP_TRACY_WAIT=30 `
+/// in cmd keeps the space, and a padded number must still be read.
+#[cfg(any(feature = "tracy", test))]
+fn parse_tracy_wait(value: Option<&str>) -> Option<f64> {
+    value
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_tracy_wait;
+
+    #[test]
+    fn parse_tracy_wait_reads_a_padded_number_and_defaults_to_none() {
+        assert_eq!(parse_tracy_wait(None), None);
+        assert_eq!(parse_tracy_wait(Some("30")), Some(30.0));
+        assert_eq!(parse_tracy_wait(Some(" 30 ")), Some(30.0));
+        assert_eq!(parse_tracy_wait(Some("30 ")), Some(30.0));
+        assert_eq!(parse_tracy_wait(Some("0")), Some(0.0));
+        assert_eq!(parse_tracy_wait(Some("1.5")), Some(1.5));
+        assert_eq!(parse_tracy_wait(Some("soon")), None);
+        assert_eq!(parse_tracy_wait(Some("")), None);
+    }
+
+    #[test]
+    fn parse_tracy_wait_rejects_infinite_nan_and_negative_values() {
+        assert_eq!(parse_tracy_wait(Some("inf")), None);
+        assert_eq!(parse_tracy_wait(Some("NaN")), None);
+        assert_eq!(parse_tracy_wait(Some("-1")), None);
+    }
+}
+
 /// Whether the zones in the hottest paths are recorded
 /// (`LARP_TRACY_FINE=1`, read once).
 #[inline(always)]
@@ -79,7 +129,7 @@ pub fn fine() -> bool {
         static FINE: AtomicU8 = AtomicU8::new(0);
         match FINE.load(Relaxed) {
             0 => {
-                let on = std::env::var_os("LARP_TRACY_FINE").is_some_and(|v| v == "1");
+                let on = std::env::var_os("LARP_TRACY_FINE").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1"));
                 FINE.store(if on { 2 } else { 1 }, Relaxed);
                 on
             }
